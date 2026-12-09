@@ -303,7 +303,7 @@
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ voice: voiceSel.value }),
     });
-    if (!res.ok) throw new Error("could not start a session");
+    if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || `could not start a session (HTTP ${res.status})`);
     const data = await res.json();
     sessionId = data.session_id;
     agentName = data.agent_name || agentName;
@@ -356,6 +356,7 @@
           method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ voice: voiceSel.value }),
         });
         const d = await r.json();
+        if (!r.ok) throw new Error(d.detail || `could not start a session (HTTP ${r.status})`);
         sessionId = d.session_id; agentName = d.agent_name || agentName;
         addMsg("agent", d.reply, "AI disclosure");
       }

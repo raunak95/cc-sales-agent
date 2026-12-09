@@ -17,6 +17,7 @@ TTS_PACE_SCALE = float(os.getenv("SARVAM_TTS_PACE_SCALE", "1.0"))   # global spe
 TTS_LANGS = {"bn-IN", "en-IN", "gu-IN", "hi-IN", "kn-IN", "ml-IN", "mr-IN", "od-IN", "pa-IN", "ta-IN", "te-IN"}
 
 _client: httpx.AsyncClient | None = None
+_client_loop: asyncio.AbstractEventLoop | None = None
 
 
 class SarvamError(RuntimeError):
@@ -31,9 +32,12 @@ def _headers() -> dict:
 
 
 def client() -> httpx.AsyncClient:
-    global _client
-    if _client is None:
+    """Shared connection pool, rebuilt if the event loop changed (serverless runtimes may use a new loop)."""
+    global _client, _client_loop
+    loop = asyncio.get_running_loop()
+    if _client is None or _client_loop is not loop or _client.is_closed:
         _client = httpx.AsyncClient(base_url=API, timeout=httpx.Timeout(30.0, connect=10.0))
+        _client_loop = loop
     return _client
 
 

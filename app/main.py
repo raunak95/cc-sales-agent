@@ -13,12 +13,12 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile  # noqa: E402
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile  # noqa: E402
 from fastapi.responses import FileResponse, JSONResponse  # noqa: E402
 from fastapi.staticfiles import StaticFiles  # noqa: E402
 from pydantic import BaseModel  # noqa: E402
 
-from . import agent, leads, sarvam  # noqa: E402
+from . import agent, leads, sarvam, storage  # noqa: E402
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("app")
@@ -29,6 +29,13 @@ SESSION_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 
 app = FastAPI(title="HDFC Bank Credit Card Sales Voice Agent")
 _greeting_audio: dict[str, bytes] = {}
+
+
+@app.exception_handler(Exception)
+async def unhandled(request: Request, exc: Exception):
+    """Log the traceback (visible in Vercel/Render logs) and return a short JSON reason to the UI."""
+    log.exception("unhandled error on %s", request.url.path)
+    return JSONResponse({"detail": f"server error: {type(exc).__name__}: {str(exc)[:160]}"}, status_code=500)
 
 
 def _check_session(session_id: str) -> str:
@@ -55,7 +62,8 @@ async def _speak(text: str, hint: str, voice: str, tone: str) -> tuple[str | Non
 
 @app.get("/api/health")
 async def health():
-    return {"ok": True, "model": agent.MODEL, "stt": sarvam.STT_MODEL, "tts": sarvam.TTS_MODEL}
+    return {"ok": True, "model": agent.MODEL, "stt": sarvam.STT_MODEL, "tts": sarvam.TTS_MODEL,
+            "storage": storage.backend()}
 
 
 @app.get("/api/voices")

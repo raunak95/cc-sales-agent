@@ -153,7 +153,9 @@ talking to an AI, not a human. It is seeded into session memory so the agent nev
 | `SALES_TEAM_EMAIL` | `raunak95@gmail.com` | Callback invite recipient |
 | `SMTP_HOST` / `SMTP_PORT` / `SMTP_USER` / `SMTP_PASSWORD` / `SMTP_FROM` | Gmail, 587 | Without SMTP, callbacks are saved but not emailed |
 | `ADMIN_TOKEN` | — | Any secret string; protects `GET /api/leads?token=…` |
-| `DATA_DIR` | `./data` | Where `sessions.db` and `leads.db` live (mount a volume in production) |
+| `REDIS_URL` (or `KV_URL`) | — | Store conversation memory and leads in Redis. **Required on Vercel / any multi-instance host** |
+| `SESSION_TTL_SECONDS` | `604800` | Expiry for Redis conversation memory (7 days) |
+| `DATA_DIR` | `./data` (`/tmp/cc-sales-agent` on Vercel) | SQLite location when Redis isn't configured (mount a volume in production) |
 | `OPENAI_AGENTS_DISABLE_TRACING` | `false` | Set `1` to stop sending traces to OpenAI |
 
 ---
@@ -192,13 +194,22 @@ after changing environment variables.
 **Render (Blueprint, included):** push to GitHub → Render → New → Blueprint → select the repo (`render.yaml`) → set
 `OPENAI_API_KEY`, `SARVAM_API_KEY`, `SMTP_USER`, `SMTP_PASSWORD` → open the `https://…onrender.com` URL.
 
+**Vercel:** works with zero config (FastAPI is detected), but Vercel runs serverless instances with a read-only code
+bundle. Without Redis the app falls back to SQLite in `/tmp`, which is per-instance and wiped on cold start: calls
+can lose memory mid-conversation, and leads disappear. For a reliable deployment:
+1. Vercel → Storage / Marketplace → add a Redis database (e.g. Upstash or Redis Cloud) and connect it to the project.
+   It injects `REDIS_URL` or `KV_URL`; either works.
+2. Add `OPENAI_API_KEY`, `SARVAM_API_KEY` (and SMTP vars) as **Secret** variables. Make sure no `SARVAM_TTS_MODEL=bulbul:v3`
+   is left over, or expressive voices are disabled.
+3. Redeploy, then check `GET /api/health`: `"storage": "redis"`.
+
 **Any container host** (Cloud Run, Azure Container Apps, ECS, Fly.io, Railway): `docker build -t card-agent . &&
 docker run -p 8000:8000 --env-file .env card-agent`. The container honours `$PORT`.
 
 **Production checklist:**
 
 - [ ] HTTPS (required for the mic)
-- [ ] Persistent volume for `DATA_DIR`, or move sessions and leads to Postgres/Redis before scaling past one instance
+- [ ] Persistent volume for `DATA_DIR`, or set `REDIS_URL` before scaling past one instance (mandatory on serverless)
 - [ ] Set `ADMIN_TOKEN`; put `/api/leads` behind SSO, or replace it with a CRM push (Salesforce/LeadSquared webhook in `leads.py`)
 - [ ] Rate limiting per IP/session (public page that spends API credits); consider CAPTCHA or OTP before long calls
 - [ ] Decide tracing and data-retention policy (OpenAI traces, SQLite transcripts); add a retention job
@@ -217,7 +228,8 @@ docker run -p 8000:8000 --env-file .env card-agent`. The container honours `$POR
 | `app/sarvam.py` | Sarvam STT/TTS clients, voice profiles, tone → persona + prosody mapping, v3 fallback |
 | `app/kb.py` | Card catalog, live/snapshot card pages, FAQ search (BM25) |
 | `app/hdfc_scraper.py` | Fetches and cleans hdfc.bank.in card pages |
-| `app/leads.py` | Lead storage (SQLite), callback `.ics` invite over SMTP |
+| `app/storage.py` | Picks Redis (`REDIS_URL`) or SQLite for conversation memory and leads |
+| `app/leads.py` | Lead storage (Redis or SQLite), application and callback emails (`.ics` invite) over SMTP |
 | `app/main.py` | FastAPI routes, per-turn orchestration and timing |
 | `static/` | Voice UI: AudioWorklet capture, WAV encoding, endpointing, barge-in, visualizer, voice picker |
 | `data/catalog.json` | Curated summary of 20 consumer cards (fees, waivers, benefits, eligibility) |

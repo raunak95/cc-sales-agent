@@ -6,7 +6,6 @@ import json
 import os
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from pathlib import Path
 from typing import Literal
 
 from agents import (
@@ -15,18 +14,16 @@ from agents import (
     InputGuardrailTripwireTriggered,
     RunContextWrapper,
     Runner,
-    SQLiteSession,
     TResponseInputItem,
     function_tool,
     input_guardrail,
 )
 from pydantic import BaseModel, Field
 
-from . import kb, leads
+from . import kb, leads, storage
 
 MODEL = os.getenv("OPENAI_MODEL", "gpt-5.6-luna")
 GUARDRAIL_MODEL = os.getenv("OPENAI_GUARDRAIL_MODEL", MODEL)
-SESSION_DB = str(Path(os.getenv("DATA_DIR", Path(__file__).resolve().parent.parent / "data")) / "sessions.db")
 
 Tone = Literal["excited", "warm", "empathetic", "neutral", "serious"]
 
@@ -239,10 +236,10 @@ def start_application(
     if len(digits) != 10:
         return "Invalid mobile number: ask the customer to repeat their 10-digit mobile number."
     card = kb.resolve_card(card_name)
-    ref = leads.save_lead(
-        "application", ctx.context.session_id, name=full_name, phone=digits, email=email, city=city,
-        employment=employment_type, monthly_income=monthly_income, card=card["name"] if card else card_name,
-    )
+    lead = dict(name=full_name, phone=digits, email=email, city=city, employment=employment_type,
+                monthly_income=monthly_income, card=card["name"] if card else card_name)
+    ref = leads.save_lead("application", ctx.context.session_id, **lead)
+    leads.update_email_status(ref, leads.send_application_notice(ref, lead))
     return json.dumps({
         "status": "application_started",
         "reference": ref,
@@ -346,7 +343,8 @@ sales_agent = Agent[CallContext](
 # ----------------------------------------------------------------------------- entry point
 async def seed_greeting(session_id: str, agent_name: str) -> str:
     text = greeting(agent_name)
-    await SQLiteSession(session_id, SESSION_DB).add_items([{"role": "assistant", "content": text}])
+    async with storage.conversation(session_id) as session:
+        await session.add_items([{"role": "assistant", "content": text}])
     return text
 
 
@@ -360,21 +358,21 @@ async def respond(
     heard_fraction: float | None = None,
 ) -> tuple[AgentReply, bool]:
     """Run one agent turn. Returns (reply, blocked_by_guardrail)."""
-    session = SQLiteSession(session_id, SESSION_DB)
     ctx = CallContext(session_id=session_id, agent_name=agent_name, gender=gender, language=language)
     tags = f"[lang={language}]"
     if interrupted:
         pct = f" after hearing about {round(heard_fraction * 100)}% of your last reply" if heard_fraction is not None else ""
         tags += f" [interrupted: the customer cut you off{pct}]"
-    try:
-        result = await Runner.run(sales_agent, f"{tags} {user_text}", session=session, context=ctx, max_turns=8)
-        out = result.final_output
-        if isinstance(out, AgentReply):
-            return AgentReply(tone=out.tone, text=out.text.strip()), False
-        return AgentReply(tone="neutral", text=str(out).strip()), False
-    except InputGuardrailTripwireTriggered:
-        reply = REFUSALS.get(language, REFUSALS["en-IN"])
-        if gender == "male":
-            reply = reply.replace("सकती", "सकता")  # grammatical gender for a male voice
-        await session.add_items([{"role": "assistant", "content": reply}])
-        return AgentReply(tone="serious", text=reply), True
+    async with storage.conversation(session_id) as session:
+        try:
+            result = await Runner.run(sales_agent, f"{tags} {user_text}", session=session, context=ctx, max_turns=8)
+            out = result.final_output
+            if isinstance(out, AgentReply):
+                return AgentReply(tone=out.tone, text=out.text.strip()), False
+            return AgentReply(tone="neutral", text=str(out).strip()), False
+        except InputGuardrailTripwireTriggered:
+            reply = REFUSALS.get(language, REFUSALS["en-IN"])
+            if gender == "male":
+                reply = reply.replace("सकती", "सकता")  # grammatical gender for a male voice
+            await session.add_items([{"role": "assistant", "content": reply}])
+            return AgentReply(tone="serious", text=reply), True
