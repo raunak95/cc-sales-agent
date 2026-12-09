@@ -15,10 +15,22 @@
         <p class="sub">for HDFC Bank · voice assistant</p>
       </div>
     </div>
-    <label class="toggle" title="Automatically listen again after the agent finishes speaking">
-      <input type="checkbox" id="handsfree" checked />
-      <span>Hands-free</span>
-    </label>
+    <div class="controls">
+      <label class="select" title="Agent voice (Sarvam Bulbul)">
+        <span class="sr-only">Voice</span>
+        <select id="voice" aria-label="Agent voice">
+          <option value="simran" data-name="Simran">Simran (female, energetic)</option>
+        </select>
+      </label>
+      <label class="toggle" title="Talk over the agent to interrupt it">
+        <input type="checkbox" id="interrupt" checked />
+        <span>Voice interrupt</span>
+      </label>
+      <label class="toggle" title="Automatically listen again after the agent finishes speaking">
+        <input type="checkbox" id="handsfree" checked />
+        <span>Hands-free</span>
+      </label>
+    </div>
   </header>
 
   <main class="stage">
@@ -32,8 +44,8 @@
         <span class="spinner" aria-hidden="true"></span>
       </button>
     </div>
-    <p id="status" class="status" aria-live="polite">Tap the mic to talk to Priya</p>
-    <p id="hint" class="hint">Speak in English, Hindi or any major Indian language.</p>
+    <p id="status" class="status" aria-live="polite">Tap the mic to talk to Simran</p>
+    <p id="hint" class="hint">Speak in English, Hindi or any major Indian language. You can talk over the agent to interrupt.</p>
   </main>
 
   <section class="convo" aria-label="Conversation">
