@@ -1,0 +1,336 @@
+[
+  {
+    "slug": "millennia",
+    "name": "Millennia Credit Card",
+    "category": "Cashback (online shoppers, young professionals)",
+    "best_for": "People who shop online a lot on Amazon, Flipkart, Myntra, Swiggy, Zomato, Uber, BookMyShow",
+    "joining_fee": "₹1,000 + taxes",
+    "renewal_fee": "₹1,000 + taxes",
+    "fee_waiver": "Renewal fee waived on spends of ₹1,00,000 in a year before renewal",
+    "key_benefits": [
+      "5% CashBack on Amazon, Flipkart, Myntra, Tata CLiQ, Swiggy, Zomato, Uber, BookMyShow, Sony LIV, Cult.fit",
+      "1% CashBack on other spends",
+      "₹1,000 gift voucher OR 1 domestic lounge access on ₹1 lakh spend per calendar quarter",
+      "1% fuel surcharge waiver (₹400–₹5,000 txns, max ₹250/cycle), up to 50 days interest-free"
+    ],
+    "eligibility": "Salaried: age 21–40, net monthly income > ₹35,000. Self-employed: age 21–40, ITR > ₹6 lakh p.a.",
+    "url": "https://www.hdfc.bank.in/credit-cards/millennia-credit-card"
+  },
+  {
+    "slug": "moneyback-plus",
+    "name": "MoneyBack+ Credit Card",
+    "category": "Everyday rewards (entry level)",
+    "best_for": "Everyday spenders on groceries and online shopping wanting a low-fee card",
+    "joining_fee": "₹500 + taxes (500 reward points on fee payment)",
+    "renewal_fee": "₹500 + taxes",
+    "fee_waiver": "Renewal fee waived on spends of ₹50,000 in a year",
+    "key_benefits": [
+      "10X CashPoints (up to 2.5% value back) on Amazon, Flipkart, Swiggy, Reliance Smart SuperStore, BigBasket",
+      "2 CashPoints per ₹200 on other spends",
+      "Extra 10% off on Swiggy Dineout",
+      "1 CashPoint = up to ₹0.25"
+    ],
+    "eligibility": "Salaried: age 21–60, net monthly income > ₹20,000. Self-employed: age 21–65, ITR > ₹6 lakh p.a.",
+    "url": "https://www.hdfc.bank.in/credit-cards/moneyback-plus-credit-card"
+  },
+  {
+    "slug": "freedom",
+    "name": "Freedom Credit Card",
+    "category": "Entry level / first credit card",
+    "best_for": "First-time card users, students turning earners, low income threshold",
+    "joining_fee": "₹500 + taxes (500 reward points on fee payment)",
+    "renewal_fee": "₹500 + taxes",
+    "fee_waiver": "Renewal fee waived on spends of ₹50,000 in a year",
+    "key_benefits": [
+      "10X CashPoints on BigBasket, BookMyShow, OYO, Swiggy and Uber",
+      "1 reward point per ₹200 on other spends",
+      "Extra 10% off on Swiggy Dineout",
+      "Up to 50 days interest-free credit"
+    ],
+    "eligibility": "Salaried: age 21–60, net monthly income > ₹12,000. Self-employed: age 21–65, ITR > ₹6 lakh p.a.",
+    "url": "https://www.hdfc.bank.in/credit-cards/freedom-credit-card"
+  },
+  {
+    "slug": "phonepe-uno",
+    "name": "PhonePe HDFC Bank Uno Credit Card",
+    "category": "Digital / UPI (RuPay, works on PhonePe UPI)",
+    "best_for": "Heavy PhonePe users who pay bills and scan-and-pay via UPI",
+    "joining_fee": "₹499 + taxes",
+    "renewal_fee": "₹499 + taxes",
+    "fee_waiver": "Annual fee waived on spends of ₹1,00,000 in the previous year",
+    "key_benefits": [
+      "2% reward points on select PhonePe categories (bills, recharges, travel)",
+      "1% on select online brands and 1% on UPI Scan & Pay",
+      "Up to 1,500 reward points per month"
+    ],
+    "eligibility": "Salaried: age 21–60, gross monthly income > ₹25,000. Self-employed: age 21–65, income ₹26 lakh p.a. as listed on the bank page.",
+    "url": "https://www.hdfc.bank.in/credit-cards/phonepe-hdfc-bank-uno-credit-card"
+  },
+  {
+    "slug": "phonepe-ultimo",
+    "name": "PhonePe HDFC Bank Ultimo Credit Card",
+    "category": "Digital / UPI (premium variant)",
+    "best_for": "Higher-spending PhonePe users who want accelerated rewards",
+    "joining_fee": "₹999 + taxes",
+    "renewal_fee": "₹999 + taxes",
+    "fee_waiver": "Annual fee waived on spends of ₹2,00,000 in the previous year",
+    "key_benefits": [
+      "10% reward points on select PhonePe categories",
+      "5% on select online brands",
+      "1% on UPI Scan & Pay"
+    ],
+    "eligibility": "Salaried: age 21–60, gross monthly income > ₹25,000. Self-employed: age 21–65, income ₹26 lakh p.a. as listed on the bank page.",
+    "url": "https://www.hdfc.bank.in/credit-cards/phonepe-hdfc-bank-ultimo-credit-card"
+  },
+  {
+    "slug": "infinia",
+    "name": "INFINIA Metal Edition Credit Card",
+    "category": "Super premium (by invitation only)",
+    "best_for": "Very high spenders and frequent international travellers; invite-only",
+    "joining_fee": "₹12,500 + taxes (12,500 reward points welcome benefit)",
+    "renewal_fee": "₹12,500 + taxes (12,500 reward points on renewal)",
+    "fee_waiver": "Renewal fee waived on spends of ₹10 lakh in the preceding 12 months",
+    "key_benefits": [
+      "5 reward points per ₹150, up to 10X via SmartBuy",
+      "Unlimited domestic and international lounge access for primary and add-on (Priority Pass, 1,000+ lounges)",
+      "Unlimited complimentary golf games and lessons globally",
+      "Club Marriott membership (up to 50% off dining & stays in Asia-Pacific); ITC hotels stay 3 nights pay 2"
+    ],
+    "eligibility": "By invitation only. Customers can express interest; the bank invites based on relationship and spends.",
+    "url": "https://www.hdfc.bank.in/credit-cards/infinia-credit-card"
+  },
+  {
+    "slug": "diners-black",
+    "name": "Diners Club Black Metal Edition Credit Card",
+    "category": "Super premium",
+    "best_for": "High-income travellers, golfers and diners",
+    "joining_fee": "₹10,000 + taxes",
+    "renewal_fee": "₹10,000 + taxes",
+    "fee_waiver": "Renewal fee waived on spends of ₹8 lakh in 12 months",
+    "key_benefits": [
+      "Unlimited lounge access to 1,300+ lounges in India and worldwide for primary and add-on",
+      "6 complimentary golf games per quarter",
+      "10,000 bonus reward points on ₹4 lakh quarterly spend; 2X on weekend dining; up to 10X via SmartBuy",
+      "2% forex markup on foreign currency spends"
+    ],
+    "eligibility": "Salaried: age 21–60, net monthly income > ₹2.5 lakh. Self-employed: age 21–65, net income > ₹30 lakh p.a.",
+    "url": "https://www.hdfc.bank.in/credit-cards/diners-club-black-metal-edition-credit-card"
+  },
+  {
+    "slug": "pixel-play",
+    "name": "PIXEL Play Credit Card",
+    "category": "Digital (app-based, customisable)",
+    "best_for": "Young, digital-first users who want to choose their own cashback categories",
+    "joining_fee": "₹500 + taxes (waived on ₹20,000 spend within 90 days)",
+    "renewal_fee": "₹500 + taxes",
+    "fee_waiver": "Renewal fee waived on spends of ₹1 lakh in preceding 12 months",
+    "key_benefits": [
+      "5% CashBack on any two chosen category packs (dining, travel, entertainment, etc.)",
+      "3% CashBack on choice of Amazon, Flipkart or PayZapp",
+      "Customisable card design and billing cycle, 100% digital via PayZapp",
+      "FD-backed variant available with no credit score or income proof"
+    ],
+    "eligibility": "Salaried: age 21–60, monthly income ₹25,000. Self-employed: age 21–65, ITR > ₹6 lakh p.a.",
+    "url": "https://www.hdfc.bank.in/credit-cards/pixel-play-credit-card"
+  },
+  {
+    "slug": "pixel-go",
+    "name": "PIXEL Go Credit Card",
+    "category": "Digital / entry level",
+    "best_for": "First-time users and those wanting a simple digital card with a low income threshold",
+    "joining_fee": "₹250 + taxes (waived on ₹10,000 spend within 90 days)",
+    "renewal_fee": "₹250 + taxes",
+    "fee_waiver": "Renewal fee waived on spends of ₹50,000 in preceding 12 months",
+    "key_benefits": [
+      "1% CashBack on eligible transactions including UPI",
+      "5% CashBack via SmartBuy",
+      "Up to 10% off restaurant bills via Swiggy Dineout",
+      "FD-backed variant: up to 90% of FD value as limit, no credit score needed"
+    ],
+    "eligibility": "Salaried: age 21–60, monthly income ₹12,000. Self-employed: age 21–65, ITR > ₹6 lakh p.a.",
+    "url": "https://www.hdfc.bank.in/credit-cards/pixel-go-credit-card"
+  },
+  {
+    "slug": "upi-rupay",
+    "name": "HDFC Bank UPI RuPay Credit Card",
+    "category": "Digital / UPI (virtual RuPay card)",
+    "best_for": "People who mostly pay by UPI and want credit + rewards on UPI at a tiny fee",
+    "joining_fee": "₹99 + taxes",
+    "renewal_fee": "₹99 + taxes",
+    "fee_waiver": "Renewal fee waived on spends of ₹25,000 in a year",
+    "key_benefits": [
+      "3% CashPoints on groceries, supermarket, dining and PayZapp (PayZapp replaced by pharmacy from 01-01-2027)",
+      "2% CashPoints on utility bills, 1% on other spends",
+      "Link to any UPI app; each category capped at 500 points per cycle"
+    ],
+    "eligibility": "Check eligibility in the application flow; standard HDFC income/age norms apply.",
+    "url": "https://www.hdfc.bank.in/credit-cards/hdfc-bank-upi-rupay-credit-card"
+  },
+  {
+    "slug": "regalia-gold",
+    "name": "Regalia Gold Credit Card",
+    "category": "Premium travel & lifestyle",
+    "best_for": "Frequent flyers and high spenders who want lounge access, vouchers and travel rewards",
+    "joining_fee": "₹2,500 + taxes (₹2,500 welcome gift voucher)",
+    "renewal_fee": "₹2,500 + taxes",
+    "fee_waiver": "Renewal fee waived on spends of ₹4 lakh in a year",
+    "key_benefits": [
+      "4 reward points per ₹150 retail spend; 5X on Myntra, Nykaa, Reliance Digital; up to 10X on flights & hotels via SmartBuy",
+      "3 domestic lounge visits per quarter (on ₹60,000 previous-quarter spend) + 6 international via Priority Pass per year",
+      "Swiggy One and MMT Black Gold membership on ₹1 lakh spend in first 90 days",
+      "₹5,000 flight vouchers at ₹5 lakh and ₹7.5 lakh annual spend; ₹1,500 Myntra/Nykaa vouchers on ₹1.5 lakh quarterly spend",
+      "₹1 crore air accident cover"
+    ],
+    "eligibility": "Salaried: age 21–60, net monthly income > ₹1 lakh (Govt) or > ₹1.5 lakh (non-Govt). Self-employed: age 21–65, ITR > ₹18 lakh p.a.",
+    "url": "https://www.hdfc.bank.in/credit-cards/regalia-gold-credit-card"
+  },
+  {
+    "slug": "diners-privilege",
+    "name": "Diners Club Privilege Credit Card",
+    "category": "Premium lifestyle (mid-tier)",
+    "best_for": "Food delivery lovers, movie-goers and occasional travellers",
+    "joining_fee": "₹1,000 + taxes",
+    "renewal_fee": "₹1,000 + taxes",
+    "fee_waiver": "Renewal fee waived on spends of ₹3 lakh in a year",
+    "key_benefits": [
+      "5X reward points on Swiggy and Zomato; 4 points per ₹200 elsewhere; up to 10X via SmartBuy",
+      "Buy One Get One on BookMyShow",
+      "2 domestic + 1 international lounge visit per quarter on ₹60,000 previous-quarter spend",
+      "Quarterly milestone vouchers"
+    ],
+    "eligibility": "Salaried: age 21–60, net monthly salary ₹35,000. Self-employed: age 21–65, ITR > ₹6 lakh p.a.",
+    "url": "https://www.hdfc.bank.in/credit-cards/diners-privilege-credit-card"
+  },
+  {
+    "slug": "tata-neu-infinity",
+    "name": "Tata Neu Infinity HDFC Bank Credit Card",
+    "category": "Co-branded (Tata Neu) – premium",
+    "best_for": "Heavy spenders on Tata brands: BigBasket, Croma, Tata CLiQ, Taj, Westside, Air India via Tata Neu",
+    "joining_fee": "₹1,499 + taxes",
+    "renewal_fee": "₹1,499 + taxes",
+    "fee_waiver": "Renewal fee waived on spends of ₹3 lakh in a year",
+    "key_benefits": [
+      "5% back as NeuCoins on Tata Neu and partner Tata brands, plus additional 5% on select Tata Neu categories",
+      "1.5% NeuCoins on other non-UPI spends; up to 1.5% on eligible UPI spends (RuPay variant)",
+      "8 domestic lounge visits per year (on ₹50,000 quarterly spend) + 4 international per year",
+      "1 NeuCoin = ₹1 on Tata Neu"
+    ],
+    "eligibility": "Salaried: age 21–60. Self-employed: age 21–65. Income criteria confirmed during application.",
+    "url": "https://www.hdfc.bank.in/credit-cards/tata-neu-infinity-hdfc-bank-credit-card"
+  },
+  {
+    "slug": "tata-neu-plus",
+    "name": "Tata Neu Plus HDFC Bank Credit Card",
+    "category": "Co-branded (Tata Neu) – entry",
+    "best_for": "Moderate spenders on Tata brands who want a low-fee co-branded card",
+    "joining_fee": "₹499 + taxes",
+    "renewal_fee": "₹499 + taxes",
+    "fee_waiver": "Renewal fee waived on spends of ₹1 lakh in a year",
+    "key_benefits": [
+      "2% back as NeuCoins on Tata Neu and partner Tata brands, plus additional 5% on select categories",
+      "1% NeuCoins on other non-UPI spends; up to 1% on eligible UPI spends",
+      "Complimentary domestic airport lounge access (spend-based)"
+    ],
+    "eligibility": "Salaried: age 21–60. Self-employed: age 21–65. Income criteria confirmed during application.",
+    "url": "https://www.hdfc.bank.in/credit-cards/tata-neu-plus-hdfc-bank-credit-card"
+  },
+  {
+    "slug": "swiggy-ornge",
+    "name": "Swiggy Ornge HDFC Bank Credit Card",
+    "category": "Co-branded (Swiggy) – food & online",
+    "best_for": "Regular Swiggy food, Instamart and Dineout users",
+    "joining_fee": "₹500 + taxes",
+    "renewal_fee": "₹500 + taxes",
+    "fee_waiver": "Renewal fee waived on spends of ₹1.5 lakh in a year",
+    "key_benefits": [
+      "Free 12-month Swiggy One membership on activation",
+      "5% CashBack on Swiggy (food, Instamart, Dineout) and select online merchants",
+      "1% CashBack on other spends",
+      "Mastercard golf: 12 free golf lessons a year"
+    ],
+    "eligibility": "Salaried: age 21–60. Self-employed: age 21–65, ITR > ₹6 lakh p.a.",
+    "url": "https://www.hdfc.bank.in/credit-cards/swiggy-ornge-hdfc-bank-credit-card"
+  },
+  {
+    "slug": "swiggy-blck",
+    "name": "Swiggy BLCK HDFC Bank Credit Card",
+    "category": "Co-branded (Swiggy) – premium",
+    "best_for": "Very frequent Swiggy users who spend big on food delivery and quick commerce",
+    "joining_fee": "₹1,000 + taxes (waived on ₹75,000 spend in first 90 days)",
+    "renewal_fee": "₹1,000 + taxes",
+    "fee_waiver": "Renewal fee waived on spends of ₹2 lakh in a year",
+    "key_benefits": [
+      "10% CashBack on Swiggy app (food, Instamart, Dineout)",
+      "5% CashBack on select online spends, 1% on others",
+      "Free 3-month Swiggy BLCK membership",
+      "Mastercard golf: 12 free golf lessons a year"
+    ],
+    "eligibility": "Salaried: age 21–60. Self-employed: age 21–65, ITR > ₹12 lakh p.a.",
+    "url": "https://www.hdfc.bank.in/credit-cards/swiggy-blck-hdfc-bank-credit-card"
+  },
+  {
+    "slug": "swiggy",
+    "name": "Swiggy HDFC Bank Credit Card (legacy)",
+    "category": "Co-branded (Swiggy) – being migrated",
+    "best_for": "Existing holders only; new customers should consider Swiggy Ornge or Swiggy BLCK",
+    "joining_fee": "₹500 + taxes",
+    "renewal_fee": "₹500 + taxes",
+    "fee_waiver": "Renewal fee waived on spends of ₹2 lakh in a year",
+    "key_benefits": [
+      "Existing holders are being moved in phases to Swiggy Ornge or Swiggy BLCK"
+    ],
+    "eligibility": "Salaried: age 21–60, monthly income ₹15,000+. Self-employed: age 21–65, ITR > ₹6 lakh.",
+    "url": "https://www.hdfc.bank.in/credit-cards/swiggy-hdfc-bank-credit-card"
+  },
+  {
+    "slug": "marriott-bonvoy",
+    "name": "Marriott Bonvoy HDFC Bank Credit Card",
+    "category": "Co-branded travel (hotels)",
+    "best_for": "People who stay at Marriott hotels and want free nights and elite status",
+    "joining_fee": "₹3,000 + taxes (1 Free Night Award + Silver Elite status as welcome)",
+    "renewal_fee": "₹3,000 + taxes",
+    "fee_waiver": "No fee waiver on this card",
+    "key_benefits": [
+      "Free Night Awards (up to 15,000 points each) at ₹6 lakh, ₹9 lakh and ₹15 lakh annual spend – up to 4 free nights a year",
+      "10 Elite Night Credits; complimentary Marriott Bonvoy Silver Elite status",
+      "Complimentary domestic and international lounge access each year",
+      "2 golf lessons and 2 golf course access per quarter"
+    ],
+    "eligibility": "Salaried: age 21–60, net monthly income > ₹1 lakh. Self-employed: age 21–65, ITR > ₹15 lakh p.a.",
+    "url": "https://www.hdfc.bank.in/credit-cards/marriott-bonvoy-credit-card"
+  },
+  {
+    "slug": "indianoil",
+    "name": "IndianOil HDFC Bank Credit Card",
+    "category": "Fuel",
+    "best_for": "Daily commuters who spend a lot on fuel, groceries and bills",
+    "joining_fee": "₹500 + taxes",
+    "renewal_fee": "₹500 + taxes",
+    "fee_waiver": "Renewal fee waived on spends of ₹50,000 in the first year",
+    "key_benefits": [
+      "5% of spends as Fuel Points at IndianOil outlets (max 250/month for first 6 months, 150/month after)",
+      "5% Fuel Points on groceries and bill payments (max 100 points/month per category)",
+      "1 Fuel Point per ₹150 on other spends including UPI",
+      "Redeem Fuel Points for free fuel via IndianOil XTRAREWARDS; 1% fuel surcharge waiver"
+    ],
+    "eligibility": "Salaried: age 21–60, net monthly income > ₹10,000. Self-employed: age 21–65, ITR > ₹6 lakh p.a.",
+    "url": "https://www.hdfc.bank.in/credit-cards/indianoil-hdfc-bank-credit-card"
+  },
+  {
+    "slug": "irctc",
+    "name": "IRCTC HDFC Bank Credit Card",
+    "category": "Travel (rail)",
+    "best_for": "Frequent train travellers booking on IRCTC",
+    "joining_fee": "₹500 + taxes (₹500 gift voucher welcome benefit)",
+    "renewal_fee": "₹500 + taxes",
+    "fee_waiver": "Renewal fee waived on spends of ₹1.5 lakh in a year",
+    "key_benefits": [
+      "5 reward points per ₹100 on IRCTC website and Rail Connect app",
+      "Additional 5% CashBack on IRCTC bookings via SmartBuy",
+      "1% IRCTC transaction charge waiver",
+      "Complimentary IRCTC executive lounge access at select railway stations"
+    ],
+    "eligibility": "Salaried: age 21–60, monthly income ₹12,000. Self-employed: age 21–65, ITR > ₹6 lakh p.a.",
+    "url": "https://www.hdfc.bank.in/credit-cards/irctc-credit-card"
+  }
+]

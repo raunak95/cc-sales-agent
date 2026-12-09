@@ -1,0 +1,9 @@
+openai-agents==0.26.2
+openai==3.66.0
+fastapi==0.166.0
+uvicorn[standard]==0.56.0
+httpx==0.29.0
+beautifulsoup4==4.15.0
+python-multipart==0.0.34
+python-dotenv==1.2.4
+pydantic==2.14.4

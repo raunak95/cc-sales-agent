@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Credit Card Sales Agent for HDFC Bank</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <header class="top">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true"></span>
+      <div>
+        <h1>Credit Card Sales Agent</h1>
+        <p class="sub">for HDFC Bank · voice assistant</p>
+      </div>
+    </div>
+    <label class="toggle" title="Automatically listen again after the agent finishes speaking">
+      <input type="checkbox" id="handsfree" checked />
+      <span>Hands-free</span>
+    </label>
+  </header>
+
+  <main class="stage">
+    <div class="mic-wrap" id="micWrap">
+      <canvas id="viz" width="440" height="440" aria-hidden="true"></canvas>
+      <button id="mic" class="mic" aria-label="Start talking">
+        <svg class="icon-mic" viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M12 14a3 3 0 0 0 3-3V5a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3Zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-3.08A7 7 0 0 0 19 11h-2Z"/>
+        </svg>
+        <svg class="icon-stop" viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
+        <span class="spinner" aria-hidden="true"></span>
+      </button>
+    </div>
+    <p id="status" class="status" aria-live="polite">Tap the mic to talk to Priya</p>
+    <p id="hint" class="hint">Speak in English, Hindi or any major Indian language.</p>
+  </main>
+
+  <section class="convo" aria-label="Conversation">
+    <div id="log" class="log"></div>
+    <form id="textForm" class="text-form" autocomplete="off">
+      <input id="textInput" type="text" placeholder="Or type a message…" maxlength="500" />
+      <button type="submit">Send</button>
+    </form>
+  </section>
+
+  <footer class="foot">
+    Demo AI agent built on public product information from hdfc.bank.in. Not an official HDFC Bank service.
+    Never share card numbers, CVV, OTP or passwords.
+  </footer>
+
+  <audio id="player" preload="auto"></audio>
+  <script src="/static/app.js"></script>
+</body>
+</html>
