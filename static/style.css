@@ -32,6 +32,13 @@ body {
 h1 { margin: 0; font-size: clamp(20px, 3.2vw, 28px); letter-spacing: -.02em; color: var(--navy); }
 .sub { margin: 2px 0 0; color: var(--muted); font-size: 14px; }
 
+.controls { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; justify-content: flex-end; }
+.select select {
+  font: inherit; font-size: 14px; color: var(--ink); background: #fff; border: 1px solid var(--line);
+  border-radius: 10px; padding: 7px 10px; cursor: pointer;
+}
+.select select:focus { outline: 2px solid rgba(31, 111, 209, .35); }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 .toggle { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 14px; cursor: pointer; user-select: none; }
 .toggle input { accent-color: var(--blue); width: 16px; height: 16px; }
 
@@ -100,6 +107,8 @@ h1 { margin: 0; font-size: clamp(20px, 3.2vw, 28px); letter-spacing: -.02em; col
 
 @media (max-width: 560px) {
   .top { padding: 14px 16px 0; }
-  .toggle span { display: none; }
+  .top { flex-wrap: wrap; }
+  .controls { gap: 10px; justify-content: flex-start; }
+  .toggle { font-size: 13px; }
   .log { max-height: 30vh; }
 }

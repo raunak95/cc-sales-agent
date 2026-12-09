@@ -10,9 +10,10 @@ import httpx
 
 API = "https://api.sarvam.ai"
 STT_MODEL = os.getenv("SARVAM_STT_MODEL", "saaras:v4")
-TTS_MODEL = os.getenv("SARVAM_TTS_MODEL", "bulbul:v3")
-TTS_SPEAKER = os.getenv("SARVAM_TTS_SPEAKER", "priya")
-TTS_PACE = float(os.getenv("SARVAM_TTS_PACE", "1.05"))
+TTS_MODEL = os.getenv("SARVAM_TTS_MODEL", "bulbul:v4-flash")      # expressive, low-latency tier for voice agents
+TTS_FALLBACK_MODEL = "bulbul:v3"                                     # other languages + safety net
+DEFAULT_VOICE = os.getenv("SARVAM_DEFAULT_VOICE", "simran")
+TTS_PACE_SCALE = float(os.getenv("SARVAM_TTS_PACE_SCALE", "1.0"))   # global speed multiplier
 TTS_LANGS = {"bn-IN", "en-IN", "gu-IN", "hi-IN", "kn-IN", "ml-IN", "mr-IN", "od-IN", "pa-IN", "ta-IN", "te-IN"}
 
 _client: httpx.AsyncClient | None = None
@@ -94,29 +95,99 @@ def _chunks(text: str, limit: int = 1500) -> list[str]:
     return parts
 
 
-async def _tts_one(text: str, language: str) -> bytes:
+# ----------------------------------------------------------------------------- voices & tone
+# Bulbul has no emotion tags or SSML. Expressiveness comes from (a) bulbul:v4-flash personas, whose ID encodes a
+# delivery style (<name>_<lang>_<style>), and (b) prosody: pace, pitch, loudness and temperature.
+# Each voice keeps the same speaker name across tones so the caller hears one person whose energy changes.
+TONES = ("excited", "warm", "empathetic", "neutral", "serious")
+
+VOICES: dict[str, dict] = {
+    "simran": {
+        "label": "Simran (female, energetic)", "gender": "female", "v3": "simran",
+        "en-IN": {"excited": "simran_en_ads", "warm": "simran_en_sales", "empathetic": "simran_en_customer",
+                  "neutral": "simran_en_conversation", "serious": "simran_en_customer"},
+        "hi-IN": {"excited": "simran_hi_social_excited", "warm": "simran_hi_sales", "empathetic": "simran_hi_conversation",
+                  "neutral": "simran_hi_assistant", "serious": "simran_hi_assistant"},
+    },
+    "ishita": {
+        "label": "Ishita (female, friendly)", "gender": "female", "v3": "ishita",
+        "en-IN": {"excited": "ishita_en_social", "warm": "ishita_enhi_customer_expressive", "empathetic": "ishita_en_customer",
+                  "neutral": "ishita_en_customer", "serious": "ishita_en_customer"},
+        "hi-IN": {"excited": "ishita_hi_ads", "warm": "ishita_hi_ads_informal", "empathetic": "ishita_hi_banking",
+                  "neutral": "ishita_hi_banking", "serious": "ishita_hi_banking"},
+    },
+    "shubh": {
+        "label": "Shubh (male, confident)", "gender": "male", "v3": "shubh",
+        "en-IN": {"excited": "shubh_en_ads", "warm": "shubh_enhi_banking", "empathetic": "shubh_en_narration_gentle",
+                  "neutral": "shubh_enhi_banking", "serious": "shubh_en_narration"},
+        "hi-IN": {"excited": "shubh_hi_ads", "warm": "shubh_hi_ecomm", "empathetic": "shubh_hi_customer",
+                  "neutral": "shubh_hi_customer", "serious": "shubh_hi_customer"},
+    },
+}
+
+# Prosody per tone (Sarvam ranges: pace 0.5-2, pitch -0.5..0.5, loudness 0.1-2.5, temperature 0.01-1).
+PROSODY: dict[str, dict] = {
+    "excited":    {"pace": 1.10, "pitch": 0.05,  "loudness": 1.15, "temperature": 0.80},
+    "warm":       {"pace": 1.04, "pitch": 0.02,  "loudness": 1.05, "temperature": 0.70},
+    "empathetic": {"pace": 0.95, "pitch": -0.03, "loudness": 1.00, "temperature": 0.60},
+    "neutral":    {"pace": 1.04, "pitch": 0.0,   "loudness": 1.00, "temperature": 0.60},
+    "serious":    {"pace": 0.97, "pitch": -0.04, "loudness": 1.00, "temperature": 0.45},
+}
+
+
+def voice_options() -> list[dict]:
+    return [{"id": k, "label": v["label"], "name": k.capitalize()} for k, v in VOICES.items()]
+
+
+def resolve_voice(voice: str | None) -> str:
+    return voice if voice in VOICES else DEFAULT_VOICE
+
+
+def pick_speaker(voice: str, language: str, tone: str) -> tuple[str, str]:
+    """Return (model, speaker) for a voice/language/tone. v4-flash personas exist for en/hi; else use v3."""
+    profile = VOICES[resolve_voice(voice)]
+    tone = tone if tone in TONES else "neutral"
+    if TTS_MODEL.startswith("bulbul:v4") and language in profile:
+        return TTS_MODEL, profile[language][tone]
+    return TTS_FALLBACK_MODEL, profile["v3"]
+
+
+async def _tts_one(text: str, language: str, model: str, speaker: str, tone: str) -> bytes:
+    p = PROSODY.get(tone, PROSODY["neutral"])
     resp = await client().post(
         "/text-to-speech",
         headers=_headers(),
         json={
             "text": text,
             "language_code": language,
-            "model": TTS_MODEL,
-            "speaker": TTS_SPEAKER,
-            "pace": TTS_PACE,
+            "model": model,
+            "speaker": speaker,
+            "pace": round(min(2.0, max(0.5, p["pace"] * TTS_PACE_SCALE)), 2),
+            "pitch": p["pitch"],
+            "loudness": p["loudness"],
+            "temperature": p["temperature"],
             "speech_sample_rate": 24000,
             "enable_preprocessing": True,
             "output_audio_codec": "mp3",
         },
     )
     if resp.status_code != 200:
-        raise SarvamError(f"TTS failed ({resp.status_code}): {resp.text[:300]}")
+        raise SarvamError(f"TTS failed ({resp.status_code}, {model}/{speaker}): {resp.text[:300]}")
     return b"".join(base64.b64decode(a) for a in resp.json().get("audios", []))
 
 
-async def text_to_speech(text: str, language: str) -> bytes:
-    """Synthesize speech as MP3 bytes."""
+async def text_to_speech(text: str, language: str, voice: str = DEFAULT_VOICE, tone: str = "neutral") -> bytes:
+    """Synthesize speech as MP3 bytes in the given voice and tone; falls back to bulbul:v3 on error."""
     if language not in TTS_LANGS:
         language = "en-IN"
-    parts = await asyncio.gather(*(_tts_one(c, language) for c in _chunks(text)))
+    voice = resolve_voice(voice)
+    model, speaker = pick_speaker(voice, language, tone)
+    chunks = _chunks(text)
+    try:
+        parts = await asyncio.gather(*(_tts_one(c, language, model, speaker, tone) for c in chunks))
+    except SarvamError:
+        if model == TTS_FALLBACK_MODEL:
+            raise
+        fb = VOICES[voice]["v3"]
+        parts = await asyncio.gather(*(_tts_one(c, language, TTS_FALLBACK_MODEL, fb, tone) for c in chunks))
     return b"".join(parts)
