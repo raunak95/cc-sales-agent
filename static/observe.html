@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#0b2a5b" />
+  <meta name="robots" content="noindex" />
+  <title>Call observability · Credit Card Sales Agent</title>
+  <link rel="stylesheet" href="/static/style.css?v=7" />
+  <link rel="stylesheet" href="/static/observe.css?v=7" />
+</head>
+<body class="obs">
+  <header class="top">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true"></span>
+      <div>
+        <h1>Call observability</h1>
+        <p class="sub">Traces and sales evaluations for every call</p>
+      </div>
+    </div>
+    <div class="top-actions">
+      <a class="btn" href="/" title="Back to the agent">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 14a3 3 0 0 0 3-3V5a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3Zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-3.08A7 7 0 0 0 19 11h-2Z"/></svg>
+        <span>Agent</span>
+      </a>
+      <button id="promptBtn" class="btn" type="button" hidden>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3h10l4 4v14H5V3Zm2 2v14h10V8h-3V5H7Zm2 6h6v2H9v-2Zm0 4h6v2H9v-2Z"/></svg>
+        <span>Prompt</span>
+      </button>
+      <button id="refreshBtn" class="btn" type="button" hidden>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M17.7 6.3A8 8 0 1 0 20 12h-2a6 6 0 1 1-1.8-4.2L13 11h7V4l-2.3 2.3Z"/></svg>
+        <span>Refresh</span>
+      </button>
+    </div>
+  </header>
+
+  <!-- admin token gate -->
+  <section id="gate" class="card gate" hidden>
+    <h2>Admin access</h2>
+    <p class="muted">Call traces include transcripts and customer details. Enter the server's <code>ADMIN_TOKEN</code>.</p>
+    <form id="gateForm" class="gate-form">
+      <input id="tokenInput" type="password" autocomplete="current-password" placeholder="Admin token" aria-label="Admin token" required />
+      <button class="btn primary" type="submit">Open</button>
+    </form>
+    <p id="gateError" class="error" hidden></p>
+  </section>
+
+  <main id="app" class="obs-main" hidden>
+    <section class="kpis" id="kpis" aria-label="Summary"></section>
+
+    <div class="obs-grid">
+      <section class="card calls" aria-label="Calls">
+        <div class="calls-head">
+          <h2>Calls</h2>
+          <span class="muted" id="callCount"></span>
+        </div>
+        <div class="filters">
+          <select id="outcomeFilter" aria-label="Filter by outcome">
+            <option value="">All outcomes</option>
+            <option value="application">Application</option>
+            <option value="callback">Callback</option>
+            <option value="none">No lead</option>
+            <option value="blocked">Blocked</option>
+          </select>
+          <input id="search" type="search" placeholder="Search summary or id" aria-label="Search calls" />
+        </div>
+        <ol id="callList" class="call-list"></ol>
+        <p id="noCalls" class="muted pad" hidden>No calls yet. Make a call on the agent page and it will show up here.</p>
+      </section>
+
+      <section class="card detail" id="detail" aria-label="Call detail">
+        <div class="detail-empty" id="detailEmpty">
+          <p class="empty-title">Pick a call</p>
+          <p class="muted">See its evaluation, transcript and the trace of every turn.</p>
+        </div>
+        <div id="detailBody" hidden></div>
+      </section>
+    </div>
+  </main>
+
+  <dialog id="promptDlg" class="prompt-dlg">
+    <div class="dlg-head">
+      <h2>System prompt</h2>
+      <button class="btn" type="button" id="promptClose">Close</button>
+    </div>
+    <pre id="promptText"></pre>
+  </dialog>
+
+  <div id="tip" class="tip" role="tooltip" hidden></div>
+  <script src="/static/observe.js?v=7"></script>
+</body>
+</html>

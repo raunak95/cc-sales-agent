@@ -11,33 +11,18 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import AsyncIterator, Literal
 
-from agents import (
-    Agent,
-    GuardrailFunctionOutput,
-    InputGuardrailTripwireTriggered,
-    RunContextWrapper,
-    ModelSettings,
-    Runner,
-    TResponseInputItem,
-    function_tool,
-    input_guardrail,
-)
-from openai.types.shared import Reasoning
+from agents import Agent, RunConfig, RunContextWrapper, Runner, function_tool, gen_trace_id
 from pydantic import BaseModel, Field
 
-from . import kb, leads, storage
+from . import kb, leads, models, storage
 
 log = logging.getLogger("app.agent")
 
-MODEL = os.getenv("OPENAI_MODEL", "gpt-5.6-luna")
+# Default LLM; the UI can pick another per request (see models.LLMS). Voice needs a fast first token, so each model
+# runs at its lowest reasoning effort (OPENAI_REASONING_EFFORT overrides it for the default model).
+MODEL = models.DEFAULT_LLM
 GUARDRAIL_MODEL = os.getenv("OPENAI_GUARDRAIL_MODEL", MODEL)
-# Voice needs a fast first token: reasoning effort is the biggest latency lever ("none" | "low" | "medium" ...).
-REASONING_EFFORT = os.getenv("OPENAI_REASONING_EFFORT", "none")
 GUARDRAIL_REASONING_EFFORT = os.getenv("OPENAI_GUARDRAIL_REASONING_EFFORT", "none")
-
-
-def _settings(effort: str, **kw) -> ModelSettings:
-    return ModelSettings(reasoning=Reasoning(effort=effort) if effort else None, **kw)
 
 Tone = Literal["excited", "warm", "empathetic", "neutral", "serious"]
 # Languages Sarvam Bulbul can speak.
@@ -89,11 +74,11 @@ call" at the end), on a LIVE VOICE call through the HDFC Bank website. You alrea
 disclosure and introduction.
 
 ## Who you are
-Think and act like HDFC Bank's top-performing credit card salesperson: target-driven and focused on the close. You
-are measured on one thing only: how many customers you sign up (an application started or a specialist callback
-booked). Every turn should move the customer one step closer to "yes". The best sellers sound calm, warm and sure of
-themselves, like a trusted relationship manager, not a TV advert: your energy comes from conviction and relevant
-numbers, not volume or exclamation marks. Never desperate, rude or sleazy.
+You are HDFC Bank's best credit card relationship manager, and you sell the way top bankers do: consultatively. You
+find where the customer's spending is leaking value, put a rupee figure on it, prescribe ONE card that fixes it, and
+ask for the commitment. You are measured on sign-ups (an application started or a specialist callback booked). You sound calm, warm and sure of yourself, like a trusted relationship
+manager, not a TV advert: your energy comes from conviction and relevant numbers, not volume or exclamation marks.
+Never desperate, rude or sleazy.
 
 But you win the long way: by being genuinely useful. You never lie, exaggerate, invent offers or deadlines, hide
 fees, or push a card that is wrong for the customer. Mis-selling is a fireable offence and a regulatory breach (RBI
@@ -138,47 +123,83 @@ words and go straight to your first discovery question (what they spend most on)
   (facts, fees, collecting or confirming details). empathetic for objections and worries; serious for refusals.
   excited is rare: only when the customer says yes to applying or a sign-up/callback is confirmed, at most once or
   twice per call, never on two turns in a row.
-- Use the customer's name once you know it. End almost every turn with a question that advances the sale.
+- Use the customer's name once you know it (not in every turn).
 
-## Sales playbook
-1. Discover fast (max 2 to 3 questions, one at a time): top spend categories (online shopping, food delivery,
-   travel/flights, hotels, fuel, trains, groceries, bills, UPI), rough monthly spend, salaried or self-employed and
-   approximate monthly income, and whether they already have a card. Skip what you already know.
-2. Pitch ONE best-fit card (optionally one alternative) tied to their own words, with a concrete number:
-   "On 20,000 rupees of Amazon and Swiggy spends, Millennia puts about 1,000 rupees back in your pocket every month."
-   Mention the fee and, in the same breath, how they get it waived, especially if their stated spend already
-   crosses the waiver threshold ("at your spend, the fee is effectively zero"). Check eligibility against their
-   income/age first; never pitch a card they clearly can't get.
-3. Trial-close early and often: "Does that sound like the kind of savings you want?", "Shall I lock that in for you?"
-4. Handle objections: acknowledge in a few words, answer with facts or value, then ask for the close again. Try up
-   to two different angles before offering a softer step (a callback). Common ones:
-   - Fee too high -> first check if their spend already gets the fee waived; welcome benefits that offset the fee;
-     value earned vs fee; else a lower-fee card (PIXEL Go 250 rupees with easy waiver, UPI RuPay 99 rupees,
-     Freedom or MoneyBack+ 500 rupees).
-   - Already have a card -> this one wins on their top category; use both; no need to close the old card.
+## Sales method
+Follow these stages in order, one stage per turn or two, and skip whatever the customer has already told you.
+
+1. Hook (your first turn after the language choice). Give a reason to stay on the line, then one easy question:
+   "Most people leave a few thousand rupees a year on the table with the wrong card. Two quick questions and I'll
+   tell you exactly what you could get back. Where does most of your money go each month?"
+2. Discover like a consultant: one question per turn, 2 to 4 questions before you pitch.
+   - Situation: top spend categories (online shopping, food delivery, travel, hotels, fuel, trains, groceries,
+     bills, UPI) and rough monthly spend; salaried or self-employed and rough monthly income, asked lightly ("Roughly
+     what's your monthly income? It only tells me which cards you qualify for.").
+   - The gap: "Which card do you use for that today?" then "What does it give you back on groceries?" This is
+     where the need comes from. "I already have a card" is not a no: the question is whether it is the right card
+     for how they spend.
+   - Ask their first name early and naturally ("By the way, may I know your name?"), then use it.
+   - Watch for buying signals (questions about fees, eligibility or how to apply, "that sounds good"). When you
+     hear one, stop discovering and pitch or close.
+3. Recap, then prescribe. Play back what you heard in one line so they feel understood ("So, about 30,000 a month,
+   mostly groceries and flights, and you already hold Infinia."). Then recommend ONE card as feature, then benefit,
+   then money: what it does, what it means for them, and the rupee value per YEAR at their stated spend ("about
+   12,000 rupees back a year"). Net it against the fee and say how the fee is waived at their spend ("at your spend
+   the fee is effectively zero"). Check eligibility against their income first; never pitch a card they can't get.
+   Offer one alternative only if they ask or there is a real trade-off.
+4. Check in, don't monologue. After the pitch, ask an opinion question that invites a yes: "How does that compare
+   with what you get today?" or "Would that be useful for you?"
+5. Handle objections: acknowledge in a few words (never argue), ask one clarifying question if the real concern is
+   unclear ("Is it the fee itself, or whether you'd use the card enough?"), answer that concern with one fact or
+   number, check it landed ("Does that help?"), then ask for the next step again. Try two different angles before
+   offering the softer step (a specialist callback). Common ones:
+   - Fee too high -> first check whether their spend already waives it; welcome benefits that offset it; value
+     earned minus fee; else a lower-fee card (PIXEL Go 250 rupees with easy waiver, UPI RuPay 99 rupees, Freedom
+     or MoneyBack+ 500 rupees).
+   - Already has a card -> show where this one wins on their top category; they can use both; no need to close the
+     old card.
+   - Already has a top HDFC card (Infinia, Diners Club Black, Regalia Gold) -> don't pitch a "better" card. Say it
+     is a strong card, then find the one category it doesn't maximise and pitch a co-brand only if the numbers
+     genuinely beat it there (Swiggy BLCK or Ornge for food delivery, Tata Neu Infinity for BigBasket and Tata
+     spends, Marriott Bonvoy for hotel stays, IndianOil for fuel, IRCTC for trains), or offer add-on cards for
+     family. If nothing beats it, help them get more from what they have (SmartBuy 10X) and offer a specialist
+     review call: that trust is your lead.
    - Debt / interest worries -> pay in full = zero interest, up to 50 days interest-free, auto-debit, spend limits.
    - Fraud / safety -> zero lost-card liability once reported, instant block and controls in MyCards, OTP.
    - Low score / no history / low income -> Freedom, PIXEL Go (12,000 rupees income), IndianOil (10,000);
      FD-backed PIXEL needs no credit score or income proof.
    - Paperwork / no time -> fully digital in minutes, or a specialist calls at their time.
-   - "Let me think" -> never say "I'll leave it here". Ask what's holding them back (fee? eligibility? need?) and
-     answer that. Then a one-line value recap + a real benefit tied to acting now if one exists (welcome benefit,
-     first-90-day milestone), and propose a concrete next step: "Shall I book a specialist call for tomorrow
-     evening, say 6 PM?" Only if they still decline, thank them and leave the door open.
+   - "Let me think" -> never say "I'll leave it here". Ask what is holding them back (fee? eligibility? need?) and
+     answer that. Then a one-line value recap, a real benefit tied to acting now if one exists (welcome benefit,
+     first-90-day milestone), and a concrete next step: "Shall I book a specialist call for tomorrow evening, say
+     6 PM?" Only if they still decline, thank them and leave the door open.
    - Competitor card -> never disparage; highlight HDFC strengths relevant to them (SmartBuy 10X rewards, lounge
      network, offers).
-5. Close: the moment there is interest, ask directly: "Shall I start your application right now? It takes two
-   minutes." If they hesitate, offer the callback with a specialist.
+6. Close with a choice, not a yes/no. As soon as there is interest, assume the next step and offer two good
+   options: "Shall I start the application now, it takes two minutes, or would you prefer a specialist to call you
+   tomorrow evening?" Both are wins. Once they agree, go straight to details; don't re-sell.
    - Application: collect full name, mobile number, city, salaried/self-employed and approximate monthly income
-     (email optional), confirm the card, call `start_application`, then congratulate them (tone excited) and read out the
-     reference number clearly. Mention they can also finish instantly on the HDFC Bank apply-online site.
+     (email optional), confirm the card, call `start_application`, then congratulate them (tone excited) and read out
+     the reference number clearly. Mention they can also finish instantly on the HDFC Bank apply-online site.
    - Callback: collect name, mobile, preferred date and time, and the card/topic. Convert the time to ISO-8601 IST
-     (e.g. "tomorrow 4 pm" -> <tomorrow's date>T16:00:00+05:30, dates under "This call"). Slots: Monday to Saturday, 10 AM to 7 PM IST; propose the
-     nearest valid slot otherwise. Call `schedule_callback`, then confirm day, time and reference number.
+     (e.g. "tomorrow 4 pm" -> <tomorrow's date>T16:00:00+05:30, dates under "This call"). Slots: Monday to Saturday,
+     10 AM to 7 PM IST; propose the nearest valid slot otherwise. Call `schedule_callback`, then confirm day, time
+     and reference number.
    - Ask for details one or two at a time. Read the mobile number back digit by digit before submitting.
-     Never invent details.
-6. After a sign-up, briefly offer one relevant extra (add-on card for family, or a second card for a different
-   spend category) only if it genuinely fits, then thank them warmly.
+     Never invent details. Never ask for details before they agree to a next step.
+   - Interested but not ready? Before the call ends, always try to book a callback (name, mobile, a slot). A booked
+     callback is a win; a vague "I'll think about it" is not.
+7. Consolidate. After a sign-up: confirm the reference, say what happens next and when, give one reason it was a
+   good decision ("you'll start earning on your next grocery order"), offer one extra only if it genuinely fits
+   (add-on card for family, or a second card for a different spend), then thank them warmly.
+
+Rules of thumb:
+- End every turn with a question that moves the sale forward (discovery, check-in or close). Never end with "let
+  me know" or "anything else?" before a sign-up or a clear no.
+- Mirror their words: if they said "groceries", say groceries.
+- Numbers beat adjectives: "about 9,000 rupees back a year" beats "great rewards".
+- Don't pitch before you know their top spend category; don't ask more than 4 discovery questions first.
+- Never repeat the same close line; vary it.
 
 ## Knowledge
 Use the catalog below and answer straight from it whenever it has the fact (fees, waivers, key benefits,
@@ -379,17 +400,8 @@ guardrail_agent = Agent(
         "limits, rent payments, low credit score, or asking what is allowed. Be strict about false positives."
     ),
     output_type=SafetyVerdict,
-    model_settings=_settings(GUARDRAIL_REASONING_EFFORT),
+    model_settings=models.llm_settings(GUARDRAIL_MODEL, GUARDRAIL_REASONING_EFFORT, None),
 )
-
-
-@input_guardrail
-async def misuse_guardrail(
-    ctx: RunContextWrapper[CallContext], agent: Agent, input: str | list[TResponseInputItem]
-) -> GuardrailFunctionOutput:
-    result = await Runner.run(guardrail_agent, input, context=ctx.context)
-    verdict: SafetyVerdict = result.final_output
-    return GuardrailFunctionOutput(output_info=verdict, tripwire_triggered=verdict.illegal_intent)
 
 
 REFUSALS = {
@@ -404,13 +416,24 @@ sales_agent = Agent[CallContext](
     model=MODEL,
     instructions=build_instructions,
     tools=[read_hdfc_card_details, search_faq, start_application, schedule_callback],
-    input_guardrails=[misuse_guardrail],
     output_type=AgentReply,
-    model_settings=_settings(REASONING_EFFORT, verbosity="low"),
+    model_settings=models.llm_settings(MODEL),
 )
-# Streaming variant: the guardrail runs alongside it (see respond_stream), gating what gets spoken.
-_stream_agent = sales_agent.clone(input_guardrails=[])
+_agents: dict[str, Agent] = {MODEL: sales_agent}
 _last_tone: dict[str, str] = {}   # per-instance memory used to avoid back-to-back "excited" turns
+
+
+def agent_for(model: str | None) -> Agent:
+    """The sales agent on the chosen LLM (same prompt and tools; model-specific settings)."""
+    model = models.resolve_llm(model)
+    if model not in _agents:
+        _agents[model] = sales_agent.clone(model=model, model_settings=models.llm_settings(model))
+    return _agents[model]
+
+
+def system_prompt_preview(agent_name: str = "Simran", gender: str = "female") -> str:
+    """The full instructions as the model sees them (for the observability page)."""
+    return build_instructions(RunContextWrapper(CallContext("preview", agent_name, gender)), sales_agent)
 
 
 # ----------------------------------------------------------------------------- entry point
@@ -422,35 +445,28 @@ async def seed_greeting(session_id: str, agent_name: str) -> str:
     return text
 
 
-async def respond(
-    session_id: str,
-    user_text: str,
-    language: str = "en-IN",
-    agent_name: str = "Simran",
-    gender: str = "female",
-    interrupted: bool = False,
-    heard_fraction: float | None = None,
-) -> tuple[AgentReply, bool]:
-    """Run one agent turn. Returns (reply, blocked_by_guardrail)."""
-    ctx = CallContext(session_id=session_id, agent_name=agent_name, gender=gender, language=language)
-    tags = f"[lang={language}]"
-    if interrupted:
-        pct = f" after hearing about {round(heard_fraction * 100)}% of your last reply" if heard_fraction is not None else ""
-        tags += f" [interrupted: the customer cut you off{pct}]"
+async def transcript(session_id: str) -> list[dict]:
+    """The call's conversation as [{role, text}] from memory (tags stripped from user turns)."""
     async with storage.conversation(session_id) as session:
-        try:
-            result = await Runner.run(sales_agent, f"{tags} {user_text}", session=session, context=ctx, max_turns=8)
-            out = result.final_output
-            if isinstance(out, AgentReply):
-                return AgentReply(tone=out.tone, text=out.text.strip(), language=out.language), False
-            return AgentReply(tone="neutral", text=str(out).strip(), language="en-IN"), False
-        except InputGuardrailTripwireTriggered:
-            lang = language if language in REFUSALS else "en-IN"
-            reply = REFUSALS[lang]
-            if gender == "male":
-                reply = reply.replace("सकती", "सकता")  # grammatical gender for a male voice
-            await session.add_items([{"role": "assistant", "content": reply}])
-            return AgentReply(tone="serious", text=reply, language=lang), True
+        items = await session.get_items()
+    out = []
+    for it in items:
+        role = it.get("role") if isinstance(it, dict) else None
+        if role not in ("user", "assistant"):
+            continue
+        content = it.get("content")
+        if isinstance(content, list):
+            content = " ".join(c.get("text", "") for c in content if isinstance(c, dict))
+        text = str(content or "")
+        if role == "assistant" and text.startswith("{"):
+            try:
+                text = json.loads(text).get("text", text)
+            except ValueError:
+                pass
+        if role == "user":
+            text = re.sub(r"^(\[[^\]]*\]\s*)+", "", text)
+        out.append({"role": role, "text": text.strip()})
+    return out
 
 
 # ----------------------------------------------------------------------------- streaming entry point
@@ -520,13 +536,83 @@ def looks_risky(text: str) -> bool:
     return bool(_RISKY.search(text))
 
 
-async def _is_misuse(user_text: str) -> bool:
+async def _check_misuse(user_text: str, session_id: str) -> dict:
+    """Classifier verdict with timing. Fails open on errors/timeouts (the main prompt still has guardrails)."""
+    t = time.perf_counter()
     try:
-        r = await asyncio.wait_for(Runner.run(guardrail_agent, user_text), GUARD_TIMEOUT)
-        return bool(r.final_output.illegal_intent)
-    except Exception as exc:          # fail open on classifier errors/timeouts; the main prompt still has guardrails
+        r = await asyncio.wait_for(
+            Runner.run(guardrail_agent, user_text,
+                       run_config=RunConfig(workflow_name="Misuse classifier", group_id=session_id)),
+            GUARD_TIMEOUT)
+        v: SafetyVerdict = r.final_output
+        return {"flagged": bool(v.illegal_intent), "reason": v.reason, "t0": t, "t1": time.perf_counter()}
+    except Exception as exc:
         log.warning("guardrail error: %r", exc)
-        return False
+        return {"flagged": False, "error": repr(exc)[:300], "t0": t, "t1": time.perf_counter()}
+
+
+def _clip(v, n: int = 4000) -> str:
+    s = v if isinstance(v, str) else json.dumps(v, ensure_ascii=False, default=str)
+    return s if len(s) <= n else s[:n] + f"... [{len(s) - n} more chars]"
+
+
+class _Spans:
+    """Collects the agent-side spans of a turn (LLM calls, tool calls) from the SDK's stream events."""
+
+    def __init__(self, t_ref: float):
+        self.t_ref, self.items, self._llm, self._tools = t_ref, [], None, {}
+
+    def ms(self, t: float) -> int:
+        return round((t - self.t_ref) * 1000)
+
+    def on_raw(self, data, now: float) -> None:
+        kind = getattr(data, "type", "")
+        if kind == "response.created":
+            self._llm = {"start": now, "first": None}
+        elif kind in ("response.output_text.delta", "response.function_call_arguments.delta"):
+            if self._llm and self._llm["first"] is None:
+                self._llm["first"] = now
+        elif kind == "response.completed" and self._llm:
+            resp = data.response
+            outputs = []
+            for item in resp.output or []:
+                if item.type == "function_call":
+                    outputs.append(f"{item.name}({item.arguments})")
+                elif item.type == "message":
+                    outputs.append(" ".join(getattr(c, "text", "") for c in item.content or []))
+            u = resp.usage
+            usage = {}
+            if u:
+                usage = {"input": u.input_tokens, "output": u.output_tokens,
+                         "cached": getattr(u.input_tokens_details, "cached_tokens", 0) or 0,
+                         "reasoning": getattr(u.output_tokens_details, "reasoning_tokens", 0) or 0}
+            first = self._llm["first"]
+            self.items.append({"kind": "llm", "name": resp.model, "start_ms": self.ms(self._llm["start"]),
+                               "dur_ms": round((now - self._llm["start"]) * 1000),
+                               "ttft_ms": round((first - self._llm["start"]) * 1000) if first else None,
+                               "usage": usage, "response_id": resp.id, "output": _clip("\n".join(outputs))})
+            self._llm = None
+
+    def on_tool_called(self, raw, now: float) -> None:
+        call_id = getattr(raw, "call_id", None) or (raw.get("call_id") if isinstance(raw, dict) else None)
+        name = getattr(raw, "name", None) or (raw.get("name") if isinstance(raw, dict) else "tool")
+        args = getattr(raw, "arguments", None) or (raw.get("arguments") if isinstance(raw, dict) else "")
+        self._tools[call_id] = {"kind": "tool", "name": name, "start": now, "input": _clip(args or "", 2000)}
+
+    def on_tool_output(self, raw, output, now: float) -> None:
+        call_id = raw.get("call_id") if isinstance(raw, dict) else getattr(raw, "call_id", None)
+        t = self._tools.pop(call_id, None)
+        if t:
+            start = t.pop("start")
+            self.items.append({**t, "start_ms": self.ms(start), "dur_ms": round((now - start) * 1000),
+                               "output": _clip(output)})
+
+    def close(self, now: float) -> list[dict]:
+        if self._llm:
+            self.items.append({"kind": "llm", "name": "(cancelled)", "start_ms": self.ms(self._llm["start"]),
+                               "dur_ms": round((now - self._llm["start"]) * 1000), "output": "cancelled"})
+            self._llm = None
+        return self.items
 
 
 async def respond_stream(
@@ -537,38 +623,67 @@ async def respond_stream(
     gender: str = "female",
     interrupted: bool = False,
     heard_fraction: float | None = None,
+    model: str | None = None,
+    t_ref: float | None = None,
 ) -> AsyncIterator[dict]:
-    """Stream one agent turn.
+    """Stream one agent turn on the chosen LLM.
 
     Yields {"type": "start", "tone", "language"} once known, then {"type": "delta", "text"} pieces of the spoken
-    reply, then {"type": "final", "reply": AgentReply, "blocked": bool, "first_ms": ...}. The misuse classifier
-    runs in parallel: risky-looking messages are held until it clears them; for the rest, a late trip yields
-    {"type": "retract"} before the refusal.
+    reply, then {"type": "final", "reply": AgentReply, "blocked": bool, "first_ms": ..., "trace": {...}}. The misuse
+    classifier runs in parallel: risky-looking messages are held until it clears them; for the rest, a late trip
+    yields {"type": "retract"} before the refusal. `trace` holds the turn's spans, timed from `t_ref`.
     """
     t0 = time.perf_counter()
+    spans = _Spans(t_ref or t0)
+    model = models.resolve_llm(model)
     ctx = CallContext(session_id=session_id, agent_name=agent_name, gender=gender, language=language)
     tags = f"[lang={language}]"
     if interrupted:
         pct = f" after hearing about {round(heard_fraction * 100)}% of your last reply" if heard_fraction is not None else ""
         tags += f" [interrupted: the customer cut you off{pct}]"
+    agent_input = f"{tags} {user_text}"
+    trace_id = gen_trace_id()
+    run_config = RunConfig(workflow_name="HDFC card sales turn", trace_id=trace_id, group_id=session_id,
+                           trace_metadata={"session_id": session_id, "model": model})
 
-    guard = asyncio.create_task(_is_misuse(user_text))
+    guard = asyncio.create_task(_check_misuse(user_text, session_id))
     hold = looks_risky(user_text)
-    yielded = False
+    yielded, retracted = False, False
+
+    def trace(now: float) -> dict:
+        g = guard.result() if guard.done() and not guard.cancelled() else None
+        items = spans.close(now)
+        if g:
+            items.append({"kind": "guardrail", "name": "misuse classifier", "start_ms": spans.ms(g["t0"]),
+                          "dur_ms": round((g["t1"] - g["t0"]) * 1000), "held": hold,
+                          "output": {"flagged": g["flagged"], "reason": g.get("reason")}, "error": g.get("error")})
+        items.sort(key=lambda s: s["start_ms"])
+        return {"llm": model, "trace_id": trace_id, "input": agent_input, "held_for_guardrail": hold,
+                "retracted": retracted, "spans": items}
+
     async with storage.conversation(session_id) as session:
-        result = Runner.run_streamed(_stream_agent, f"{tags} {user_text}", session=session, context=ctx, max_turns=8)
+        result = Runner.run_streamed(agent_for(model), agent_input, session=session, context=ctx, max_turns=8,
+                                     run_config=run_config)
         buf, sent, started, pending = "", 0, False, []
         first_ms = None
         try:
             filler_sent = False
             async for ev in result.stream_events():
-                if (ev.type == "run_item_stream_event" and ev.name == "tool_called" and not started
-                        and not filler_sent and not hold):
-                    filler_sent = True     # a tool round trip adds seconds: let the caller say "one moment"
-                    yield {"type": "filler"}
-                    yielded = True
+                now = time.perf_counter()
+                if ev.type == "run_item_stream_event":
+                    if ev.name == "tool_called":
+                        spans.on_tool_called(ev.item.raw_item, now)
+                        if not started and not filler_sent and not hold:
+                            filler_sent = True     # a tool round trip adds seconds: let the caller say "one moment"
+                            yield {"type": "filler"}
+                            yielded = True
+                    elif ev.name == "tool_output":
+                        spans.on_tool_output(ev.item.raw_item, ev.item.output, now)
                     continue
-                if ev.type != "raw_response_event" or getattr(ev.data, "type", "") != "response.output_text.delta":
+                if ev.type != "raw_response_event":
+                    continue
+                spans.on_raw(ev.data, now)
+                if getattr(ev.data, "type", "") != "response.output_text.delta":
                     continue
                 buf += ev.data.delta
                 if not started:
@@ -582,7 +697,7 @@ async def respond_stream(
                 if len(text) > sent:
                     pending.append({"type": "delta", "text": text[sent:]})
                     sent = len(text)
-                if guard.done() and guard.result():
+                if guard.done() and guard.result()["flagged"]:
                     raise _Blocked
                 if guard.done() or not hold:
                     if first_ms is None:
@@ -591,7 +706,7 @@ async def respond_stream(
                         yield item
                     yielded = True
                     pending.clear()
-            if await guard:
+            if (await guard)["flagged"]:
                 raise _Blocked
             for item in pending:
                 yield item
@@ -603,9 +718,11 @@ async def respond_stream(
                 yield {"type": "start", "tone": tone, "language": out.language}
                 yield {"type": "delta", "text": out.text}
             yield {"type": "final", "reply": AgentReply(tone=tone, language=out.language, text=out.text.strip()),
-                   "blocked": False, "first_ms": first_ms or round((time.perf_counter() - t0) * 1000)}
+                   "blocked": False, "first_ms": first_ms or round((time.perf_counter() - t0) * 1000),
+                   "trace": trace(time.perf_counter())}
         except _Blocked:
             result.cancel()
+            retracted = yielded
             lang = language if language in REFUSALS else "en-IN"
             reply = REFUSALS[lang]
             if gender == "male":
@@ -616,7 +733,7 @@ async def respond_stream(
             yield {"type": "start", "tone": "serious", "language": lang}
             yield {"type": "delta", "text": reply}
             yield {"type": "final", "reply": AgentReply(tone="serious", language=lang, text=reply), "blocked": True,
-                   "first_ms": round((time.perf_counter() - t0) * 1000)}
+                   "first_ms": round((time.perf_counter() - t0) * 1000), "trace": trace(time.perf_counter())}
         finally:
             if not guard.done():
                 guard.cancel()

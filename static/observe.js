@@ -1,0 +1,454 @@
+// Observability page: list of calls, each call's sales evaluation and the trace of every turn.
+// All user-supplied text (transcripts, tool output) goes into the DOM as text nodes, never as HTML.
+(() => {
+  "use strict";
+  const $ = (id) => document.getElementById(id);
+
+  const KIND = {
+    stt: { label: "Speech-to-text", short: "STT", color: "var(--s-stt)" },
+    guardrail: { label: "Safety check", short: "Safety", color: "var(--s-guardrail)" },
+    llm: { label: "LLM call", short: "LLM", color: "var(--s-llm)" },
+    tool: { label: "Tool call", short: "Tool", color: "var(--s-tool)" },
+    tts: { label: "Text-to-speech", short: "TTS", color: "var(--s-tts)" },
+  };
+  const OUTCOME_LABEL = {
+    application_started: "Application started", callback_booked: "Callback booked",
+    interested_no_commitment: "Interested, no commitment", not_interested: "Not interested",
+    dropped_early: "Dropped early", blocked_misuse: "Blocked (misuse)", other: "Other",
+  };
+  const CORE = new Set(["needs_based_pitch", "product_explanation", "objection_handling", "lead_capture", "faq_knowledge"]);
+  const LANGS = { "en-IN": "English", "hi-IN": "Hindi", "bn-IN": "Bengali", "gu-IN": "Gujarati", "kn-IN": "Kannada",
+    "ml-IN": "Malayalam", "mr-IN": "Marathi", "od-IN": "Odia", "pa-IN": "Punjabi", "ta-IN": "Tamil", "te-IN": "Telugu" };
+
+  let token = localStorage.getItem("obsToken") || "";
+  let list = null;           // /api/obs/calls payload
+  let current = null;        // selected call (full)
+  let tab = "eval";
+  let pollTimer = null;
+  const autoEvaluated = new Set();
+
+  // ------------------------------------------------------------------ helpers
+  function h(tag, attrs, ...kids) {
+    const el = document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs || {})) {
+      if (v == null || v === false) continue;
+      if (k === "class") el.className = v;
+      else if (k === "style") el.style.cssText = v;
+      else if (k.startsWith("on")) el.addEventListener(k.slice(2), v);
+      else el.setAttribute(k, v === true ? "" : v);
+    }
+    for (const kid of kids.flat(Infinity)) {
+      if (kid == null || kid === false) continue;
+      el.append(kid instanceof Node ? kid : document.createTextNode(String(kid)));
+    }
+    return el;
+  }
+  const fmtMs = (ms) => (ms == null ? "–" : ms >= 1000 ? `${(ms / 1000).toFixed(ms >= 10000 ? 0 : 1)} s` : `${Math.round(ms)} ms`);
+  const fmtNum = (n) => (n == null ? "–" : Number(n).toLocaleString("en-IN"));
+  function fmtTime(ts, withSec) {
+    const d = new Date(ts * 1000), now = new Date();
+    const time = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: withSec ? "2-digit" : undefined });
+    return d.toDateString() === now.toDateString() ? time : `${d.toLocaleDateString([], { day: "numeric", month: "short" })}, ${time}`;
+  }
+  function duration(c) {
+    const end = c.ended_at || c.updated_at;
+    if (!end || !c.started_at) return "–";
+    const s = Math.max(0, Math.round(end - c.started_at));
+    return s >= 60 ? `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, "0")}s` : `${s}s`;
+  }
+  const median = (xs) => {
+    if (!xs.length) return null;
+    const s = [...xs].sort((a, b) => a - b), m = s.length >> 1;
+    return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
+  };
+  const pct = (xs, p) => (xs.length ? [...xs].sort((a, b) => a - b)[Math.min(xs.length - 1, Math.floor(p * xs.length))] : null);
+  const modelShort = (m) => (m || "").replace(/^(sarvam|openai)\//, "");
+
+  class AuthError extends Error {}
+  async function api(path, opts = {}) {
+    const res = await fetch(path, { ...opts, headers: { "X-Admin-Token": token, "Content-Type": "application/json" } });
+    let body = null;
+    try { body = await res.json(); } catch { /* empty */ }
+    if (res.status === 403 || res.status === 503) throw new AuthError((body && body.detail) || "Not allowed");
+    if (!res.ok) throw new Error((body && body.detail) || `HTTP ${res.status}`);
+    return body;
+  }
+
+  function outcomeBadge(c) {
+    const o = c.outcome;
+    if (o === "application") return h("span", { class: "badge good" }, h("i", { class: "ico" }), "Application");
+    if (o === "callback") return h("span", { class: "badge good" }, h("i", { class: "ico" }), "Callback");
+    if (o === "blocked") return h("span", { class: "badge critical" }, h("i", { class: "ico" }), "Blocked");
+    const ev = c.eval_outcome || (c.eval && c.eval.outcome);
+    return h("span", { class: "badge" }, h("i", { class: "ico" }), ev ? OUTCOME_LABEL[ev] || ev : "No lead");
+  }
+
+  // ------------------------------------------------------------------ gate
+  function showGate(msg) {
+    $("app").hidden = true;
+    $("refreshBtn").hidden = $("promptBtn").hidden = true;
+    $("gate").hidden = false;
+    $("gateError").hidden = !msg;
+    $("gateError").textContent = msg || "";
+    $("tokenInput").focus();
+  }
+  $("gateForm").addEventListener("submit", (e) => {
+    e.preventDefault();
+    token = $("tokenInput").value.trim();
+    localStorage.setItem("obsToken", token);
+    load();
+  });
+
+  // ------------------------------------------------------------------ list
+  async function load() {
+    try {
+      list = await api("/api/obs/calls");
+    } catch (err) {
+      if (err instanceof AuthError) { localStorage.removeItem("obsToken"); return showGate(err.message); }
+      $("noCalls").hidden = false;
+      $("noCalls").textContent = `Couldn't load calls: ${err.message}`;
+      return;
+    }
+    $("gate").hidden = true;
+    $("app").hidden = false;
+    $("refreshBtn").hidden = $("promptBtn").hidden = false;
+    renderKpis();
+    renderList();
+    const id = location.hash.slice(1);
+    if (id && (!current || current.id !== id)) select(id);
+  }
+
+  function renderKpis() {
+    const calls = list.calls;
+    const talked = calls.filter((c) => c.user_turns > 0);
+    const apps = calls.filter((c) => c.outcome === "application").length;
+    const cbs = calls.filter((c) => c.outcome === "callback").length;
+    const scored = calls.filter((c) => c.score != null);
+    const avg = scored.length ? Math.round(scored.reduce((a, c) => a + c.score, 0) / scored.length) : null;
+    const fa = calls.flatMap((c) => c.first_audio_ms || []);
+    const hot = calls.filter((c) => c.lead_temperature === "hot").length;
+    const warm = calls.filter((c) => c.lead_temperature === "warm").length;
+    const tile = (label, value, sub) => h("div", { class: "kpi" },
+      h("div", { class: "k-label" }, label), h("div", { class: "k-value" }, value), h("div", { class: "k-sub" }, sub));
+    $("kpis").replaceChildren(
+      tile("Calls", fmtNum(calls.length), `${talked.length} with a conversation`),
+      tile("Leads converted", talked.length ? `${Math.round(((apps + cbs) / talked.length) * 100)}%` : "–",
+        `${apps} application${apps === 1 ? "" : "s"} · ${cbs} callback${cbs === 1 ? "" : "s"}`),
+      tile("Avg sales score", avg == null ? "–" : `${avg}/100`, `${scored.length} evaluated`),
+      tile("Median reply time", fa.length ? fmtMs(median(fa)) : "–", fa.length ? `to first audio · p90 ${fmtMs(pct(fa, 0.9))}` : "to first audio"),
+      tile("Hot leads", fmtNum(hot), `${warm} warm`),
+    );
+  }
+
+  function renderList() {
+    const f = $("outcomeFilter").value, q = $("search").value.trim().toLowerCase();
+    const calls = list.calls.filter((c) => {
+      if (f === "none" ? c.outcome && c.outcome !== null : f && c.outcome !== f) return false;
+      if (q && !(`${c.id} ${c.summary || ""} ${c.agent_name || ""}`.toLowerCase().includes(q))) return false;
+      return true;
+    });
+    $("callCount").textContent = `${calls.length} of ${list.calls.length}`;
+    $("noCalls").hidden = list.calls.length > 0;
+    $("callList").replaceChildren(...calls.map((c) => {
+      const scoreEl = c.score != null ? h("span", { class: "score" }, `${c.score}/100`)
+        : h("span", { class: "muted" }, c.eval_status === "running" ? "Evaluating…" : c.user_turns ? "Not evaluated" : "No turns");
+      const li = h("li", {
+        class: "call-item", tabindex: "0", role: "button", "aria-current": current && current.id === c.id ? "true" : "false",
+        onclick: () => select(c.id), onkeydown: (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); select(c.id); } },
+      },
+      h("div", { class: "ci-top" }, h("span", { class: "ci-time" }, fmtTime(c.started_at)), scoreEl),
+      h("div", { class: "ci-meta" }, outcomeBadge(c), h("span", {}, `${c.user_turns || 0} turns`), h("span", {}, duration(c)),
+        c.language ? h("span", {}, LANGS[c.language] || c.language) : null,
+        c.models ? h("span", {}, modelShort(c.models.llm)) : null),
+      c.summary ? h("div", { class: "ci-sum" }, c.summary) : null);
+      return li;
+    }));
+  }
+  $("outcomeFilter").addEventListener("change", renderList);
+  $("search").addEventListener("input", renderList);
+  $("refreshBtn").addEventListener("click", async () => { await load(); if (current) select(current.id, true); });
+
+  // ------------------------------------------------------------------ detail
+  async function select(id, keepTab) {
+    clearTimeout(pollTimer);
+    if (location.hash.slice(1) !== id) history.replaceState(null, "", `#${id}`);
+    let call;
+    try { call = await api(`/api/obs/calls/${encodeURIComponent(id)}`); } catch (err) {
+      if (err instanceof AuthError) return showGate(err.message);
+      $("detailEmpty").hidden = false; $("detailBody").hidden = true;
+      $("detailEmpty").querySelector(".muted").textContent = `Couldn't open this call: ${err.message}`;
+      return;
+    }
+    current = call;
+    if (!keepTab) tab = call.eval_status === "done" || !call.turn_list.length ? "eval" : "turns";
+    document.querySelector(".obs-grid").classList.add("has-detail");
+    renderList();
+    renderDetail();
+    maybeAutoEvaluate();
+    if (call.eval_status === "running") pollTimer = setTimeout(() => select(id, true), 3000);
+  }
+
+  function maybeAutoEvaluate() {
+    const c = current;
+    if (!c || c.eval_status !== "none" || !c.turn_list.length || autoEvaluated.has(c.id)) return;
+    const idleMin = (Date.now() / 1000 - (c.updated_at || c.started_at)) / 60;
+    if (c.ended_at || idleMin > 10) { autoEvaluated.add(c.id); evaluate(); }
+  }
+
+  async function evaluate() {
+    const id = current.id;
+    const model = $("evalModel") ? $("evalModel").value : undefined;
+    current.eval_status = "running";
+    renderDetail();
+    try {
+      const call = await api(`/api/obs/calls/${encodeURIComponent(id)}/evaluate`, { method: "POST", body: JSON.stringify({ model }) });
+      if (current && current.id === id) { current = call; tab = "eval"; renderDetail(); }
+    } catch (err) {
+      if (current && current.id === id) { current.eval_status = "error"; current.eval_error = err.message; renderDetail(); }
+    }
+    load();
+  }
+
+  function renderDetail() {
+    const c = current;
+    $("detailEmpty").hidden = true;
+    const body = $("detailBody");
+    body.hidden = false;
+    const evalModels = (list && list.models.llm.options) || [];
+    const sel = h("select", { id: "evalModel", "aria-label": "Evaluator model" },
+      evalModels.map((m) => h("option", { value: m.id, selected: m.id === (c.eval_model || list.evaluator) }, m.label)));
+    const running = c.eval_status === "running";
+    const models = (c.models_used || []).map((sig) => sig.split("|"));
+    body.replaceChildren(
+      h("div", { class: "d-head" },
+        h("div", { class: "d-title" },
+          h("div", {},
+            h("button", { class: "btn sm back", type: "button", onclick: closeDetail }, "‹ Calls"),
+            h("h2", {}, `Call at ${fmtTime(c.started_at, true)}`),
+            h("div", { class: "muted" }, `${c.id} · ${duration(c)} · ${c.agent_name || ""} (${c.voice || ""})${c.ended_at ? " · ended" : ""}`)),
+          h("div", { class: "d-actions" }, sel,
+            h("button", { class: "btn sm primary", type: "button", disabled: running || !c.turn_list.length, onclick: evaluate },
+              running ? "Evaluating…" : c.eval_status === "done" ? "Re-evaluate" : "Evaluate"))),
+        h("div", { class: "chips-row" }, outcomeBadge(c),
+          c.language ? h("span", { class: "chip" }, LANGS[c.language] || c.language) : null,
+          ...(c.leads || []).map((l) => h("span", { class: "chip" }, `${l.type} ${l.reference}`)),
+          ...models.map(([s, l, t]) => h("span", { class: "chip", title: "STT · LLM · TTS" }, `${modelShort(s)} · ${l} · ${modelShort(t)}`)))),
+      h("div", { class: "tabs", role: "tablist" },
+        tabBtn("eval", "Sales evaluation"), tabBtn("turns", `Turns & traces (${c.turn_list.length})`)),
+      tab === "eval" ? evalPanel(c) : turnsPanel(c),
+    );
+  }
+  function tabBtn(id, label) {
+    return h("button", { class: "tab", role: "tab", type: "button", "aria-selected": tab === id ? "true" : "false",
+      onclick: () => { tab = id; renderDetail(); } }, label);
+  }
+  function closeDetail() {
+    current = null;
+    history.replaceState(null, "", location.pathname);
+    document.querySelector(".obs-grid").classList.remove("has-detail");
+    $("detailBody").hidden = true; $("detailEmpty").hidden = false;
+    renderList();
+  }
+
+  // ------------------------------------------------------------------ evaluation panel
+  function evalPanel(c) {
+    const ev = c.eval;
+    if (c.eval_status !== "done" || !ev) {
+      const msg = {
+        running: "Evaluating this call… usually 15–30 seconds.",
+        error: `Evaluation failed: ${c.eval_error || "unknown error"}`,
+        skipped: "Nothing to evaluate: the customer never spoke.",
+      }[c.eval_status] || (c.turn_list.length
+        ? "Not evaluated yet. Calls are graded automatically when they end; you can also run it now."
+        : "Nothing to evaluate: the customer never spoke.");
+      return h("div", { class: "panel" }, h("div", { class: "eval-state" }, running(c) ? h("span", { class: "spin" }) : null, msg));
+    }
+    const labels = ev.criteria_labels || {};
+    const order = (list && list.criteria.map((x) => x.key)) || Object.keys(ev.criteria);
+    const fact = (label, value) => h("div", { class: "fact" }, h("div", { class: "f-label" }, label), h("div", { class: "f-value" }, value));
+    return h("div", { class: "panel", role: "tabpanel" },
+      h("div", { class: "hero" },
+        h("div", { class: "hero-score", style: `--p:${ev.overall_score}`, role: "img", "aria-label": `Overall sales score ${ev.overall_score} out of 100` },
+          h("div", {}, h("span", {}, ev.overall_score), h("small", {}, "of 100"))),
+        h("div", { class: "facts" },
+          fact("Outcome", OUTCOME_LABEL[ev.outcome] || ev.outcome),
+          fact("Lead temperature", ev.lead_temperature[0].toUpperCase() + ev.lead_temperature.slice(1)),
+          fact("Conversion likelihood", `${ev.conversion_likelihood}%`),
+          fact("Card pitched", ev.recommended_card),
+          fact("Best-fit card", ev.best_fit_card),
+          fact("Graded by", `${c.eval_model || "–"} · ${fmtMs(c.eval_ms)}`))),
+      h("div", { class: "section" }, h("h3", {}, "Summary"), h("p", { class: "prose" }, ev.summary)),
+      h("div", { class: "section" }, h("h3", {}, "Customer profile"), h("p", { class: "prose" }, ev.customer_profile)),
+      h("div", { class: "section" }, h("h3", {}, "Scorecard"),
+        h("div", { class: "criteria" }, order.filter((k) => ev.criteria[k]).map((k) => {
+          const cr = ev.criteria[k], s = cr.score;
+          return h("div", { class: "crit" },
+            h("div", { class: "crit-top" },
+              h("div", { class: "crit-name" }, labels[k] || k, CORE.has(k) ? h("span", { class: "req" }, "core") : null),
+              h("div", { class: "meter", role: "img", "aria-label": s == null ? "not applicable" : `${s} out of 5` },
+                h("i", { style: `width:${s == null ? 0 : (s / 5) * 100}%` })),
+              h("div", { class: "crit-score" }, s == null ? "n/a" : `${s}/5`)),
+            h("div", { class: "crit-body" },
+              h("div", {}, cr.evidence),
+              cr.improvement ? h("div", { class: "imp" }, h("b", {}, "Do better: "), cr.improvement) : null));
+        }))),
+      h("div", { class: "lists" },
+        listCard("Strengths", ev.strengths),
+        listCard("Top improvements", ev.improvements),
+        listCard("Missed opportunities", ev.missed_opportunities),
+        ev.compliance_flags && ev.compliance_flags.length ? listCard("Compliance flags", ev.compliance_flags, "flag") : null),
+      ev.turn_notes && ev.turn_notes.length ? h("div", { class: "section" }, h("h3", {}, "Turn-by-turn coaching"),
+        ev.turn_notes.map((n) => h("div", { class: "note-turn" },
+          h("div", {}, h("b", {}, `T${n.turn}: `), n.issue),
+          h("div", { class: "better" }, "Better: ", `“${n.better_reply}”`)))) : null,
+    );
+  }
+  const running = (c) => c.eval_status === "running";
+  function listCard(title, items, cls) {
+    if (!items || !items.length) return null;
+    return h("div", { class: `list-card ${cls || ""}` }, h("h4", {}, title), h("ul", {}, items.map((x) => h("li", {}, x))));
+  }
+
+  // ------------------------------------------------------------------ turns & waterfall
+  function turnsPanel(c) {
+    if (!c.turn_list.length) return h("div", { class: "panel" }, h("p", { class: "muted" }, "No turns recorded for this call."));
+    return h("div", { class: "panel", role: "tabpanel" },
+      h("div", { class: "legend", "aria-label": "Span colours" },
+        Object.values(KIND).map((k) => h("span", {}, h("i", { style: `background:${k.color}` }), k.label)),
+        h("span", {}, h("i", { style: "background:none;border-left:2px dashed var(--navy);width:2px;border-radius:0" }), "First audio")),
+      h("div", { class: "turn", style: "border-style:dashed" }, h("div", { class: "turn-convo" },
+        h("div", { class: "say say-agent" }, h("span", { class: "who" }, "T0 · Agent opening"), c.greeting || "(greeting)"))),
+      c.turn_list.map((t, i) => turnCard(t, i + 1)));
+  }
+
+  function turnCard(t, n) {
+    const tm = t.timings || {};
+    const spans = t.spans || [];
+    const flags = [
+      t.input_mode === "text" ? "typed" : "voice",
+      t.interrupted ? `interrupted at ${Math.round((t.heard_fraction || 0) * 100)}%` : null,
+      t.held_for_guardrail ? "held for safety check" : null,
+      t.retracted ? "retracted" : null,
+      t.blocked ? "blocked" : null,
+    ].filter(Boolean);
+    const llmCalls = spans.filter((s) => s.kind === "llm");
+    const tokens = llmCalls.reduce((a, s) => { const u = s.usage || {}; a.i += u.input || 0; a.c += u.cached || 0; a.o += u.output || 0; return a; }, { i: 0, c: 0, o: 0 });
+    return h("article", { class: "turn" },
+      h("div", { class: "turn-head" },
+        h("div", {}, h("b", {}, `T${n}`), h("span", { class: "muted" }, ` · ${fmtTime(t.ts, true)}`)),
+        h("div", { class: "chips-row" },
+          h("span", { class: "chip", title: "From the end of the customer's speech (upload) to the first audio" }, `first audio ${fmtMs(tm.first_audio_ms)}`),
+          h("span", { class: "chip" }, `total ${fmtMs(tm.total_ms)}`),
+          h("span", { class: "chip" }, `${llmCalls.length} LLM call${llmCalls.length === 1 ? "" : "s"} · ${fmtNum(tokens.i)} in (${fmtNum(tokens.c)} cached) · ${fmtNum(tokens.o)} out`),
+          t.trace_id ? h("a", { class: "chip", href: `https://platform.openai.com/traces/trace?trace_id=${encodeURIComponent(t.trace_id)}`, target: "_blank", rel: "noopener" }, "OpenAI trace ↗") : null)),
+      h("div", { class: "turn-convo" },
+        h("div", { class: "say say-user" }, h("span", { class: "who" }, `Customer · ${flags.join(" · ")}`), t.user_text),
+        h("div", { class: "say say-agent" }, h("span", { class: "who" }, `Agent · ${t.tone || ""} · ${LANGS[t.reply_language] || t.reply_language || ""}`), t.reply)),
+      waterfall(spans, tm),
+      spanTable(t, spans));
+  }
+
+  function waterfall(spans, tm) {
+    if (!spans.length) return null;
+    const end = Math.max(tm.total_ms || 0, ...spans.map((s) => (s.start_ms || 0) + (s.dur_ms || 0)), 1);
+    const step = [250, 500, 1000, 2000, 2500, 5000, 10000].find((s) => end / s <= 5) || Math.ceil(end / 5000) * 1000;
+    const max = Math.ceil(end / step) * step;
+    const x = (ms) => `${(ms / max) * 100}%`;
+    const ticks = [];
+    for (let v = 0; v <= max; v += step) ticks.push(h("span", { style: `left:${x(v)}${v === max ? ";transform:translateX(-100%)" : ""}` }, fmtMs(v)));
+    const fa = tm.first_audio_ms;
+    const ttsN = { n: 0 };
+    const rows = [];
+    spans.forEach((s) => {
+      const k = KIND[s.kind] || { label: s.kind, short: s.kind, color: "#999" };
+      const name = s.kind === "tool" ? s.name : s.kind === "llm" ? `${k.short} ${s.name.replace(/-\d{4}-\d{2}-\d{2}$/, "")}` : s.kind === "tts" ? `${k.short} #${++ttsN.n}${/filler/.test(s.name) ? " filler" : ""}` : k.short;
+      const endMs = (s.start_ms || 0) + (s.dur_ms || 0);
+      const durRight = endMs / max < 0.8;
+      const detail = h("div", { class: "span-detail", hidden: true }, spanDetail(s));
+      const row = h("button", {
+        class: "wf-row", type: "button", "aria-expanded": "false",
+        "aria-label": `${k.label} ${s.name}: ${fmtMs(s.dur_ms)} starting at ${fmtMs(s.start_ms)}`,
+        onclick: () => { detail.hidden = !detail.hidden; row.setAttribute("aria-expanded", String(!detail.hidden)); },
+        onpointermove: (e) => showTip(e.clientX, e.clientY, s, k),
+        onpointerleave: hideTip,
+        onfocus: (e) => { const r = e.currentTarget.getBoundingClientRect(); showTip(r.left + 160, r.bottom, s, k); },
+        onblur: hideTip,
+      },
+      h("span", { class: "wf-label" }, h("i", { style: `background:${k.color}` }), name),
+      h("span", { class: "wf-track" },
+        fa != null ? h("span", { class: "wf-mark", style: `left:${x(fa)}` }) : null,
+        h("span", { class: `wf-bar${s.error ? " err" : ""}`, style: `left:${x(s.start_ms || 0)};width:${x(s.dur_ms || 0)};background:${k.color}` }),
+        h("span", { class: "wf-dur", style: durRight ? `left:calc(${x(endMs)} + 5px)` : `right:calc(${x(max - (s.start_ms || 0))} + 5px)` }, fmtMs(s.dur_ms))));
+      rows.push(row, detail);
+    });
+    return h("div", { class: "wf" },
+      h("div", { class: "wf-axis" }, h("span", {}, ""), h("div", { class: "wf-ticks" }, ticks,
+        fa != null ? h("span", { class: "wf-mark", style: `left:${x(fa)};bottom:-2px;top:auto;height:0` }, h("span", { style: "top:-14px" }, "first audio")) : null)),
+      rows);
+  }
+
+  function spanDetail(s) {
+    const kv = (k, v) => (v == null || v === "" ? null : h("div", {}, h("span", { class: "k" }, `${k}: `), typeof v === "string" && v.length > 80 ? h("pre", {}, v) : String(v)));
+    const u = s.usage || {};
+    return [
+      kv("Name", s.name),
+      kv("Start", fmtMs(s.start_ms)), kv("Duration", fmtMs(s.dur_ms)),
+      s.kind === "llm" ? kv("Time to first token", fmtMs(s.ttft_ms)) : null,
+      s.kind === "llm" && s.usage ? kv("Tokens", `${fmtNum(u.input)} in (${fmtNum(u.cached)} cached), ${fmtNum(u.output)} out${u.reasoning ? `, ${fmtNum(u.reasoning)} reasoning` : ""}`) : null,
+      kv("Response id", s.response_id),
+      s.kind === "tts" ? kv("Language / tone", `${s.language} / ${s.tone}`) : null,
+      s.kind === "guardrail" ? kv("Held reply until verdict", s.held ? "yes" : "no (spoken optimistically)") : null,
+      kv("Input", s.input),
+      kv("Output", typeof s.output === "object" && s.output ? JSON.stringify(s.output, null, 2) : s.output),
+      kv("Error", s.error),
+    ];
+  }
+
+  function spanTable(t, spans) {
+    return h("details", { class: "tbl" },
+      h("summary", {}, "Span table and agent input"),
+      h("div", { class: "scroll" }, h("table", {},
+        h("thead", {}, h("tr", {}, ["Kind", "Name", "Start", "Duration", "Tokens in / cached / out"].map((c, i) => h("th", { class: i >= 2 ? "num" : null }, c)))),
+        h("tbody", {}, spans.map((s) => {
+          const u = s.usage;
+          return h("tr", {},
+            h("td", {}, (KIND[s.kind] || {}).label || s.kind), h("td", {}, s.name),
+            h("td", { class: "num" }, fmtMs(s.start_ms)), h("td", { class: "num" }, fmtMs(s.dur_ms)),
+            h("td", { class: "num" }, u ? `${fmtNum(u.input)} / ${fmtNum(u.cached)} / ${fmtNum(u.output)}` : ""));
+        })))),
+      t.agent_input ? h("div", { class: "span-detail" }, h("span", { class: "k" }, "Agent input (with tags)"), h("pre", {}, t.agent_input)) : null,
+      h("div", { class: "span-detail" }, h("span", { class: "k" }, "Timings"), h("pre", {}, JSON.stringify(t.timings, null, 2))));
+  }
+
+  // ------------------------------------------------------------------ tooltip
+  const tip = $("tip");
+  function showTip(cx, cy, s, k) {
+    const u = s.usage;
+    tip.replaceChildren(
+      h("strong", {}, fmtMs(s.dur_ms)),
+      h("span", { class: "t-name" }, `${k.label} · ${s.name}`),
+      h("span", {}, `starts at ${fmtMs(s.start_ms)}`),
+      s.ttft_ms != null ? h("span", {}, `first token after ${fmtMs(s.ttft_ms)}`) : null,
+      u ? h("span", {}, `${fmtNum(u.input)} in (${fmtNum(u.cached)} cached) · ${fmtNum(u.output)} out`) : null,
+      s.error ? h("span", { style: "color:var(--critical)" }, s.error) : null,
+      h("span", { class: "t-name" }, "Click for input and output"));
+    tip.hidden = false;
+    const r = tip.getBoundingClientRect();
+    tip.style.left = `${Math.min(window.innerWidth - r.width - 8, cx + 14)}px`;
+    tip.style.top = `${Math.min(window.innerHeight - r.height - 8, cy + 14)}px`;
+  }
+  function hideTip() { tip.hidden = true; }
+  window.addEventListener("scroll", hideTip, { passive: true });
+
+  // ------------------------------------------------------------------ prompt dialog
+  $("promptBtn").addEventListener("click", async () => {
+    $("promptText").textContent = "Loading…";
+    $("promptDlg").showModal();
+    try { $("promptText").textContent = (await api("/api/obs/prompt")).system_prompt; } catch (err) { $("promptText").textContent = err.message; }
+  });
+  $("promptClose").addEventListener("click", () => $("promptDlg").close());
+
+  window.addEventListener("hashchange", () => { const id = location.hash.slice(1); if (id && (!current || current.id !== id)) select(id); });
+
+  if (token) load(); else showGate();
+})();

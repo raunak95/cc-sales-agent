@@ -16,12 +16,12 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile  # noqa: E402
+from fastapi import FastAPI, File, Form, Header, HTTPException, Request, UploadFile  # noqa: E402
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse  # noqa: E402
 from fastapi.staticfiles import StaticFiles  # noqa: E402
 from pydantic import BaseModel  # noqa: E402
 
-from . import agent, leads, sarvam, storage  # noqa: E402
+from . import agent, evaluator, leads, models, sarvam, storage, traces  # noqa: E402
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("app")
@@ -31,7 +31,7 @@ MAX_AUDIO_BYTES = 3 * 1024 * 1024
 SESSION_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 
 app = FastAPI(title="HDFC Bank Credit Card Sales Voice Agent")
-_greeting_audio: dict[str, bytes] = {}
+_greeting_audio: dict[tuple[str, str], bytes] = {}
 # Each turn runs as a background job whose events are recorded, so the agent turn completes (and is saved to memory)
 # even if the client disconnects, and a client retry with the same turn_id replays the events instead of re-running.
 class TurnJob:
@@ -136,8 +136,14 @@ def _tts_language(text: str, declared: str | None, hint: str) -> str:
 
 @app.get("/api/health")
 async def health():
-    return {"ok": True, "model": agent.MODEL, "stt": sarvam.STT_MODEL, "tts": sarvam.TTS_MODEL,
-            "storage": storage.backend()}
+    return {"ok": True, "llm": models.DEFAULT_LLM, "stt": models.resolve_stt(None), "tts": models.resolve_tts(None),
+            "guardrail": agent.GUARDRAIL_MODEL, "evaluator": evaluator.EVAL_MODEL, "storage": storage.backend()}
+
+
+@app.get("/api/models")
+async def model_options():
+    """Speech-to-text, LLM and text-to-speech models the UI can switch between."""
+    return models.options()
 
 
 @app.get("/api/voices")
@@ -147,22 +153,29 @@ async def voices():
 
 class NewSession(BaseModel):
     voice: str | None = None
+    stt: str | None = None
+    llm: str | None = None
+    tts: str | None = None
 
 
 @app.post("/api/session")
 async def new_session(body: NewSession | None = None):
     """Start a call: AI disclosure + introduction, spoken in the chosen voice."""
-    voice, name, _ = _persona(body.voice if body else None)
+    body = body or NewSession()
+    voice, name, _ = _persona(body.voice)
+    tts = models.resolve_tts(body.tts)
     session_id = secrets.token_urlsafe(16)
     text = await agent.seed_greeting(session_id, name)
-    if voice not in _greeting_audio:
+    if (tts, voice) not in _greeting_audio:
         try:  # English disclosure + a Hindi line, each in its own language, joined into one clip
-            parts = await asyncio.gather(*(sarvam.text_to_speech(t, lang, voice, "warm")
+            parts = await asyncio.gather(*(models.text_to_speech(tts, t, lang, voice, "warm")
                                            for t, lang in agent.greeting_parts(name)))
-            _greeting_audio[voice] = b"".join(parts)
+            _greeting_audio[(tts, voice)] = b"".join(parts)
         except Exception as exc:
             log.error("greeting TTS error: %s", exc)
-    audio = _greeting_audio.get(voice)
+    audio = _greeting_audio.get((tts, voice))
+    await traces.start_call(session_id, voice=voice, agent_name=name, greeting=text,
+                            models={"stt": models.resolve_stt(body.stt), "llm": models.resolve_llm(body.llm), "tts": tts})
     return {
         "session_id": session_id,
         "voice": voice,
@@ -203,20 +216,48 @@ FILLERS = {
     "en-IN": {"female": "One moment, let me check that.", "male": "One moment, let me check that."},
     "hi-IN": {"female": "एक सेकंड, मैं चेक करती हूँ।", "male": "एक सेकंड, मैं चेक करता हूँ।"},
 }
-_filler_cache: dict[tuple[str, str, str], bytes] = {}
+_filler_cache: dict[tuple[str, str, str, str], bytes] = {}
 
 
-async def _filler_audio(phrase: str, language: str, voice: str) -> bytes:
-    key = (voice, language, phrase)
+async def _filler_audio(tts: str, phrase: str, language: str, voice: str) -> bytes:
+    key = (tts, voice, language, phrase)
     if key not in _filler_cache:
-        _filler_cache[key] = await sarvam.text_to_speech(phrase, language, voice, "neutral")
+        _filler_cache[key] = await models.text_to_speech(tts, phrase, language, voice, "neutral")
     return _filler_cache[key]
 
 
+class Prefs(BaseModel):
+    """Models chosen in the UI for this turn (validated against the registry)."""
+    stt: str | None = None
+    llm: str | None = None
+    tts: str | None = None
+
+    def resolved(self) -> "Prefs":
+        return Prefs(stt=models.resolve_stt(self.stt), llm=models.resolve_llm(self.llm), tts=models.resolve_tts(self.tts))
+
+
 async def _run_turn(job: TurnJob, session_id: str, user_text: str, language: str, voice: str | None,
-                    interrupted: bool, heard_fraction: float | None, t0: float, t_stt: float) -> None:
+                    interrupted: bool, heard_fraction: float | None, t0: float, t_stt: float,
+                    prefs: Prefs, stt_span: dict | None = None) -> None:
     """Agent text streams in; each finished chunk is synthesised at once (in parallel) and emitted in order."""
     voice, name, gender = _persona(voice)
+    tts = prefs.tts
+    tts_spans: list[dict] = []
+
+    async def speak(text: str, lang_: str, tone_: str, filler: bool = False) -> bytes:
+        s = time.perf_counter()
+        err = None
+        try:
+            if filler:
+                return await _filler_audio(tts, text, lang_, voice)
+            return await models.text_to_speech(tts, text, lang_, voice, tone_)
+        except Exception as exc:
+            err = str(exc)[:300]
+            raise
+        finally:
+            tts_spans.append({"kind": "tts", "name": tts + (" (filler)" if filler else ""), "input": text,
+                              "language": lang_, "tone": tone_, "start_ms": round((s - t0) * 1000),
+                              "dur_ms": round((time.perf_counter() - s) * 1000), "error": err})
     tone, lang = "warm", language
     buf, first = "", True
     tts_tasks: list[tuple[str, asyncio.Task]] = []
@@ -227,7 +268,7 @@ async def _run_turn(job: TurnJob, session_id: str, user_text: str, language: str
         chunk = chunk.strip()
         if chunk:
             tts_lang = _tts_language(chunk, lang, language)
-            tts_tasks.append((chunk, asyncio.create_task(sarvam.text_to_speech(chunk, tts_lang, voice, tone))))
+            tts_tasks.append((chunk, asyncio.create_task(speak(chunk, tts_lang, tone))))
 
     async def emitter():
         nonlocal t_first_audio
@@ -261,7 +302,8 @@ async def _run_turn(job: TurnJob, session_id: str, user_text: str, language: str
     emit_task = asyncio.create_task(emitter())
     final = None
     try:
-        async for ev in agent.respond_stream(session_id, user_text, language, name, gender, interrupted, heard_fraction):
+        async for ev in agent.respond_stream(session_id, user_text, language, name, gender, interrupted, heard_fraction,
+                                             model=prefs.llm, t_ref=t0):
             if ev["type"] == "retract":
                 gen += 1
                 for _, task in tts_tasks:
@@ -272,7 +314,7 @@ async def _run_turn(job: TurnJob, session_id: str, user_text: str, language: str
             elif ev["type"] == "filler":
                 phrase = FILLERS.get(language, {}).get(gender)
                 if phrase and not tts_tasks:
-                    tts_tasks.append((phrase, asyncio.create_task(_filler_audio(phrase, language, voice))))
+                    tts_tasks.append((phrase, asyncio.create_task(speak(phrase, language, "neutral", filler=True))))
             elif ev["type"] == "start":
                 tone, lang = ev["tone"], ev["language"]
                 await job.emit({"type": "reply_start", "tone": tone, "language": lang})
@@ -301,6 +343,18 @@ async def _run_turn(job: TurnJob, session_id: str, user_text: str, language: str
              voice, reply.tone, interrupted, final["blocked"], len(tts_tasks), timings)
     await job.emit({"type": "done", "reply": reply.text, "tone": reply.tone, "reply_language": reply.language,
                     "guardrail_blocked": final["blocked"], "timings": timings})
+    # Trace written after the client has everything it needs, so it never delays the caller.
+    tr = final.get("trace") or {}
+    spans = ([stt_span] if stt_span else []) + tr.get("spans", []) + tts_spans
+    await traces.add_turn(session_id, {
+        "user_text": user_text, "language": language, "input_mode": "voice" if stt_span else "text",
+        "reply": reply.text, "tone": reply.tone, "reply_language": reply.language,
+        "interrupted": interrupted, "heard_fraction": heard_fraction, "blocked": final["blocked"],
+        "held_for_guardrail": tr.get("held_for_guardrail"), "retracted": tr.get("retracted"),
+        "agent_input": tr.get("input"), "trace_id": tr.get("trace_id"), "timings": timings,
+        "models": {"stt": prefs.stt if stt_span else "typed", "llm": prefs.llm, "tts": tts},
+        "spans": sorted(spans, key=lambda s: s.get("start_ms", 0)),
+    })
 
 
 @app.post("/api/turn")
@@ -312,6 +366,9 @@ async def voice_turn(
     heard_fraction: float | None = Form(None),
     language: str | None = Form(None),
     turn_id: str | None = Form(None),
+    stt: str | None = Form(None),
+    llm: str | None = Form(None),
+    tts: str | None = Form(None),
 ):
     """One voice turn, streamed as NDJSON: transcript, reply text as it is written, audio chunk by chunk, done."""
     _check_session(session_id)
@@ -323,11 +380,12 @@ async def voice_turn(
     if heard_fraction is not None:
         heard_fraction = min(1.0, max(0.0, heard_fraction))
     filename, ctype = audio.filename or "speech.wav", audio.content_type or "audio/wav"
+    prefs = Prefs(stt=stt, llm=llm, tts=tts).resolved()
 
     async def run(job: TurnJob):
         t0 = time.perf_counter()
         try:
-            transcript, lang = await sarvam.speech_to_text(data, filename, ctype, language)
+            transcript, lang = await models.speech_to_text(prefs.stt, data, filename, ctype, language)
         except sarvam.SarvamError as exc:
             log.error("STT error: %s", exc)
             raise HTTPException(502, "speech recognition failed") from exc
@@ -336,7 +394,10 @@ async def voice_turn(
             await job.emit({"type": "empty"})
             return
         await job.emit({"type": "transcript", "transcript": transcript, "language": lang})
-        await _run_turn(job, session_id, transcript, lang, voice, interrupted, heard_fraction, t0, t_stt)
+        stt_span = {"kind": "stt", "name": prefs.stt, "start_ms": 0, "dur_ms": round((t_stt - t0) * 1000),
+                    "input": f"{len(data) // 1024} KB {ctype}, language hint {language or 'auto'}",
+                    "output": f"{transcript} [{lang}]"}
+        await _run_turn(job, session_id, transcript, lang, voice, interrupted, heard_fraction, t0, t_stt, prefs, stt_span)
 
     return _stream_job(session_id, turn_id, run)
 
@@ -349,6 +410,8 @@ class TextTurn(BaseModel):
     interrupted: bool = False
     heard_fraction: float | None = None
     turn_id: str | None = None
+    llm: str | None = None
+    tts: str | None = None
 
 
 @app.post("/api/text")
@@ -362,7 +425,8 @@ async def text_turn(body: TextTurn):
 
     async def run(job: TurnJob):
         t = time.perf_counter()
-        await _run_turn(job, body.session_id, text, body.language, body.voice, body.interrupted, hf, t, t)
+        await _run_turn(job, body.session_id, text, body.language, body.voice, body.interrupted, hf, t, t,
+                        Prefs(llm=body.llm, tts=body.tts).resolved())
 
     return _stream_job(body.session_id, body.turn_id, run)
 
@@ -376,9 +440,75 @@ async def get_leads(token: str):
     return JSONResponse(leads.list_leads())
 
 
+class EndCall(BaseModel):
+    session_id: str
+
+
+@app.post("/api/session/end")
+async def end_call(body: EndCall):
+    """Mark the call ended and grade it. The caller doesn't wait for this (fire-and-forget from the UI), so the
+    evaluation never competes with a live call; it runs inside this request so it also completes on serverless."""
+    _check_session(body.session_id)
+    call = await traces.update_call(body.session_id, ended_at=time.time())
+    if call is None or not call.get("turns"):
+        return {"ok": True, "evaluated": False}
+    result = await evaluator.evaluate(body.session_id)
+    return {"ok": True, "evaluated": bool(result and result.get("eval_status") == "done")}
+
+
+# ----------------------------------------------------------------------------- observability (admin only)
+def _admin(token: str | None) -> None:
+    admin = os.getenv("ADMIN_TOKEN")
+    if not admin:
+        raise HTTPException(503, "set ADMIN_TOKEN on the server to use the observability page")
+    if not token or not secrets.compare_digest(token, admin):
+        raise HTTPException(403, "wrong admin token")
+
+
+@app.get("/api/obs/calls")
+async def obs_calls(x_admin_token: str | None = Header(None), limit: int = 200):
+    _admin(x_admin_token)
+    return {"calls": await traces.list_calls(min(max(limit, 1), 500)), "storage": storage.backend(),
+            "models": models.options(), "evaluator": evaluator.EVAL_MODEL,
+            "criteria": [{"key": k, "label": label} for k, label, _ in evaluator.CRITERIA]}
+
+
+@app.get("/api/obs/calls/{call_id}")
+async def obs_call(call_id: str, x_admin_token: str | None = Header(None)):
+    _admin(x_admin_token)
+    call = await traces.get_call(_check_session(call_id))
+    if call is None:
+        raise HTTPException(404, "no trace for this call")
+    return call
+
+
+class EvalRequest(BaseModel):
+    model: str | None = None
+
+
+@app.post("/api/obs/calls/{call_id}/evaluate")
+async def obs_evaluate(call_id: str, body: EvalRequest | None = None, x_admin_token: str | None = Header(None)):
+    _admin(x_admin_token)
+    call = await evaluator.evaluate(_check_session(call_id), model=body.model if body else None, force=True)
+    if call is None:
+        raise HTTPException(404, "no trace for this call")
+    return call
+
+
+@app.get("/api/obs/prompt")
+async def obs_prompt(x_admin_token: str | None = Header(None)):
+    _admin(x_admin_token)
+    return {"system_prompt": agent.system_prompt_preview()}
+
+
 @app.get("/")
 async def index():
     return FileResponse(STATIC / "index.html")
+
+
+@app.get("/observe")
+async def observe():
+    return FileResponse(STATIC / "observe.html")
 
 
 app.mount("/static", StaticFiles(directory=STATIC), name="static")

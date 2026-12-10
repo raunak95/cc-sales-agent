@@ -55,8 +55,12 @@ h1 { margin: 0; font-size: clamp(18px, 2.4vw, 22px); letter-spacing: -.02em; col
 .settings {
   position: absolute; z-index: 10; right: 24px; top: 64px; width: min(340px, calc(100vw - 32px));
   background: var(--card); border: 1px solid var(--line); border-radius: 16px; box-shadow: 0 18px 50px rgba(16, 32, 64, .18);
-  padding: 16px; display: grid; gap: 14px;
+  padding: 16px; display: grid; gap: 14px; max-height: calc(100dvh - 90px); overflow-y: auto; overscroll-behavior: contain;
 }
+.models { border: 0; border-top: 1px solid var(--line); margin: 0; padding: 12px 0 0; display: grid; gap: 10px; min-width: 0; }
+.models legend { padding: 0 6px 0 0; font-size: 12px; font-weight: 700; color: var(--navy); text-transform: uppercase; letter-spacing: .04em; }
+.field-hint { margin: -2px 0 0; font-size: 12px; color: var(--muted); }
+a.btn { text-decoration: none; }
 .field { display: grid; gap: 6px; font-size: 13px; font-weight: 600; color: var(--muted); }
 .field select {
   font-size: 14px; font-weight: 500; color: var(--ink); background: var(--soft); border: 1px solid var(--line);
@@ -187,7 +191,7 @@ body[data-state="speaking"] .dot { background: var(--blue-2); }
 .text-form button:hover { background: var(--blue); }
 .text-form button svg { width: 20px; height: 20px; fill: currentColor; }
 
-.foot { max-width: 1180px; padding: 16px 24px 20px; color: var(--muted); font-size: 12px; text-align: center; }
+.foot { max-width: 1180px; padding: 16px 24px calc(20px + env(safe-area-inset-bottom)); color: var(--muted); font-size: 12px; text-align: center; }
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
@@ -204,6 +208,10 @@ body[data-state="speaking"] .dot { background: var(--blue-2); }
   .brand-mark { width: 32px; height: 32px; }
   .status { font-size: 15.5px; }
   .settings { right: 14px; top: 58px; }
+  .field select, .text-form input { font-size: 16px; }   /* iOS zooms into inputs under 16px */
+  .mic-wrap { width: min(300px, 70vw); margin: 0 0 2px; }
+  .hint { font-size: 13px; }
+  .top-actions { gap: 6px; }
   .layout { padding: 12px 12px 0; gap: 14px; }
   .call { padding: 14px 14px 18px; }
   .msg { max-width: 86%; }

@@ -5,6 +5,8 @@
   const micBtn = $("mic"), wrap = $("micWrap"), statusEl = $("status"), hintEl = $("hint");
   const logEl = $("log"), convoBody = $("convoBody"), emptyEl = $("empty"), player = $("player");
   const handsfree = $("handsfree"), interruptSel = $("interrupt"), voiceSel = $("voice");
+  const modelSels = { stt: $("sttModel"), llm: $("llmModel"), tts: $("ttsModel") };
+  const modelPrefs = () => Object.fromEntries(Object.entries(modelSels).map(([k, el]) => [k, el.value || null]));
   const latencyEl = $("latency"), langChip = $("langChip"), timerEl = $("timer"), endCallBtn = $("endCall");
   const settingsBtn = $("settingsBtn"), settingsEl = $("settings"), avatarEl = $("avatar"), agentNameEl = $("agentName");
   const canvas = $("viz"), g = canvas.getContext("2d");
@@ -450,6 +452,7 @@
     form.append("voice", voiceSel.value);
     form.append("audio", wav, "speech.wav");
     form.append("turn_id", newTurnId());
+    for (const [k, v] of Object.entries(modelPrefs())) if (v) form.append(k, v);
     if (preferredLang && preferredLang !== "en-IN") form.append("language", preferredLang);
     if (pendingInterrupt) {
       form.append("interrupted", "true");
@@ -610,7 +613,7 @@
     setState("starting");
     const res = await fetch("/api/session", {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ voice: voiceSel.value }),
+      body: JSON.stringify({ voice: voiceSel.value, ...modelPrefs() }),
     });
     if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || `could not start a session (HTTP ${res.status})`);
     const data = await res.json();
@@ -627,7 +630,20 @@
     pbEnd(pb);
   }
 
+  // Ending a call triggers its sales evaluation on the server. Fire-and-forget: nothing waits on it.
+  function notifyEnd(id) {
+    if (!id) return;
+    const body = JSON.stringify({ session_id: id });
+    try {
+      fetch("/api/session/end", { method: "POST", headers: { "Content-Type": "application/json" }, body, keepalive: true }).catch(() => {});
+    } catch { /* ignore */ }
+  }
+  window.addEventListener("pagehide", () => {
+    if (sessionId) navigator.sendBeacon("/api/session/end", new Blob([JSON.stringify({ session_id: sessionId })], { type: "application/json" }));
+  });
+
   function resetCall(message) {
+    notifyEnd(sessionId);
     ++turnSeq;
     currentAbort?.abort();
     dropPlayback();
@@ -656,7 +672,8 @@
       await runTurn((signal) => fetch("/api/text", {
         method: "POST", headers: { "Content-Type": "application/json" }, signal,
         body: JSON.stringify({ session_id: sessionId, text, voice: voiceSel.value, interrupted, heard_fraction: heard,
-                               turn_id: turnId, language: preferredLang || "en-IN" }),
+                               turn_id: turnId, language: preferredLang || "en-IN", llm: modelPrefs().llm,
+                               tts: modelPrefs().tts }),
       }));
     } catch (err) {
       setState("idle");
@@ -745,6 +762,26 @@
     } catch { /* keep defaults */ }
   }
   loadVoices();
+
+  async function loadModels() {
+    try {
+      const opts = await (await fetch("/api/models")).json();
+      for (const [kind, el] of Object.entries(modelSels)) {
+        const { default: def, options } = opts[kind];
+        el.replaceChildren(...options.map((o) => {
+          const opt = document.createElement("option");
+          opt.value = o.id; opt.textContent = o.id === def ? `${o.label} (default)` : o.label;
+          return opt;
+        }));
+        const saved = localStorage.getItem(`model_${kind}`);
+        el.value = options.some((o) => o.id === saved) ? saved : def;
+      }
+    } catch { /* server picks its defaults */ }
+  }
+  for (const [kind, el] of Object.entries(modelSels)) {
+    el.addEventListener("change", () => localStorage.setItem(`model_${kind}`, el.value));
+  }
+  loadModels();
 
   // ------------------------------------------------------------------ visualizer
   function resize() {

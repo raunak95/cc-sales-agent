@@ -156,12 +156,13 @@ def resolve_voice(voice: str | None) -> str:
     return voice if voice in VOICES else DEFAULT_VOICE
 
 
-def pick_speaker(voice: str, language: str, tone: str) -> tuple[str, str]:
+def pick_speaker(voice: str, language: str, tone: str, model: str | None = None) -> tuple[str, str]:
     """Return (model, speaker) for a voice/language/tone. v4-flash personas exist for en/hi; else use v3."""
     profile = VOICES[resolve_voice(voice)]
     tone = tone if tone in TONES else "neutral"
-    if TTS_MODEL.startswith("bulbul:v4") and language in profile:
-        return TTS_MODEL, profile[language][tone]
+    model = model or TTS_MODEL
+    if model.startswith("bulbul:v4") and language in profile:
+        return model, profile[language][tone]
     return TTS_FALLBACK_MODEL, profile["v3"]
 
 
@@ -189,12 +190,13 @@ async def _tts_one(text: str, language: str, model: str, speaker: str, tone: str
     return b"".join(base64.b64decode(a) for a in resp.json().get("audios", []))
 
 
-async def text_to_speech(text: str, language: str, voice: str = DEFAULT_VOICE, tone: str = "neutral") -> bytes:
+async def text_to_speech(text: str, language: str, voice: str = DEFAULT_VOICE, tone: str = "neutral",
+                         model: str | None = None) -> bytes:
     """Synthesize speech as MP3 bytes in the given voice and tone; falls back to bulbul:v3 on error."""
     if language not in TTS_LANGS:
         language = "en-IN"
     voice = resolve_voice(voice)
-    model, speaker = pick_speaker(voice, language, tone)
+    model, speaker = pick_speaker(voice, language, tone, model)
     chunks = _chunks(text)
     try:
         parts = await asyncio.gather(*(_tts_one(c, language, model, speaker, tone) for c in chunks))
