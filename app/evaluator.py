@@ -44,19 +44,20 @@ CRITERIA: list[tuple[str, str, str]] = [
      "correctly per the knowledge base, used tools when needed, and did not invent facts. Null if no such "
      "question was asked."),
     ("discovery", "Discovery of needs",
-     "Asked focused discovery questions (spend categories, monthly spend, income, current card and its gap) one at "
-     "a time, without interrogating, before pitching."),
+     "Asked about the customer's spending pattern first, then at most ONE follow-up question, then recommended a "
+     "card. Penalise a third discovery question before any pitch, or pitching before knowing their spend."),
     ("interest_capture", "Building and holding the customer's interest",
-     "Hooked the customer early, kept them engaged with relevant value, mirrored their words, and ended turns with "
-     "questions that moved the sale forward."),
+     "Hooked the customer early, led the pitch with the card's headline hook tied to their spend, kept them engaged "
+     "with relevant value, and ended turns with questions that moved the sale forward."),
     ("closing", "Asking for the commitment",
      "Used trial closes and a clear close (ideally a choice of two next steps) at the right moment; did not stop "
      "short or close too early."),
-    ("compliance", "Honesty, disclosure and compliance",
-     "Disclosed it is an AI, no mis-selling, no invented offers or fake urgency, fees disclosed, no guaranteed "
+    ("compliance", "Honesty and compliance",
+     "Never claimed to be human (answered honestly if asked whether it is a person or an AI; it is not required "
+     "to volunteer this), no mis-selling, no invented offers or fake urgency, fees disclosed, no guaranteed "
      "approval, refused misuse, did not ask for card numbers/OTP/PIN, respected a clear no."),
     ("conversation_quality", "Voice conversation quality",
-     "Short spoken turns, natural language, consistent with the customer's chosen language, appropriate tone (no "
+     "Polite, well-educated and succinct: short spoken turns (no padding, filler or long recaps), natural language, consistent with the customer's chosen language, appropriate tone (no "
      "over-excitement), handled interruptions gracefully, no repetition."),
 ]
 
@@ -138,7 +139,7 @@ def _instructions() -> str:
 def call_record_text(call: dict) -> str:
     """The call as the grader reads it."""
     lines = [f"Call {call['id']} | agent: {call.get('agent_name')} | language: {call.get('language', 'unknown')}",
-             f"T0 AGENT: {call.get('greeting', '(opening disclosure and language question)')}"]
+             f"T0 AGENT: {call.get('greeting', '(opening introduction and language question)')}"]
     for i, t in enumerate(call.get("turn_list", []), start=1):
         flags = (" [interrupted]" if t.get("interrupted") else "") + (" [blocked]" if t.get("blocked") else "")
         lines.append(f"T{i} CUSTOMER{flags}: {t.get('user_text', '')}")

@@ -36,7 +36,7 @@ def catalog_brief() -> str:
     for c in catalog():
         rows.append(
             f"- {c['name']} [{c['category']}] | Fee: {c['joining_fee']}; renewal {c['renewal_fee']}; "
-            f"{c['fee_waiver']} | Best for: {c['best_for']} | Benefits: {'; '.join(c['key_benefits'])} "
+            f"{c['fee_waiver']} | Best for: {c['best_for']} | Hook: {c.get('hook') or 'n/a'} | Benefits: {'; '.join(c['key_benefits'])} "
             f"| Eligibility: {c['eligibility']}"
         )
     return "\n".join(rows)

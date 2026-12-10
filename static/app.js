@@ -621,8 +621,7 @@
     agentName = data.agent_name || agentName;
     preferredLang = null;
     startTimer();
-    const row = addRow("agent", data.reply);
-    setTags(row, [{ text: "AI disclosure", title: "Every call starts by saying this is an AI assistant" }]);
+    addRow("agent", data.reply);
     if (!speakGreeting || !data.audio) { setState("idle"); return; }
     ++turnSeq;
     const pb = playback = newPlayback();

@@ -1,7 +1,7 @@
 # Credit Card Sales Voice Agent for HDFC Bank
 
 A browser-based, real-time voice agent that sells HDFC Bank credit cards. A customer opens the page, taps the mic and
-talks. The agent discloses that it is an AI, discovers needs, pitches the best-fit card, handles objections, answers
+talks. The agent introduces itself, asks about spending, pitches the best-fit card, handles objections, answers
 FAQs, and closes by starting an application or booking a specialist callback. Customers can talk over the agent to
 interrupt it, in English, Hindi or other major Indian languages.
 
@@ -110,23 +110,26 @@ add a line to `LLMS`, `STTS` or `TTSS` in `app/models.py`.
 
 **Persona and sales method** (`app/agent.py: SYSTEM_PROMPT`): a consultative relationship manager measured on
 sign-ups. After the language choice it follows a fixed method: a hook (most people leave money on the table with the
-wrong card), 2–4 discovery questions one at a time that uncover the gap in their current card, a one-line recap of
-what it heard, ONE prescribed card priced in rupees per year against the fee, an opinion check-in, objection handling
+wrong card) with the spending question first, at most ONE follow-up question, then ONE card opened with that
+card's hook (a one-line headline benefit stored per card in `data/catalog.json`) and priced in rupees per year
+against the fee, an opinion check-in, objection handling
 (acknowledge → clarify → respond → confirm → ask again, two angles before a softer step), a close that offers a
 choice of two next steps (apply now or a specialist callback), and a callback attempt before letting an interested
 customer go. Customers who already hold a top HDFC card are not up-sold blindly: the agent looks for the one category
 a co-brand card wins, or offers a review call. It is bounded by explicit anti-mis-selling rules: no fabricated
 offers or deadlines, no hidden fees, no pushing an ill-fitting card, and a firm "no" is respected.
 
-**Mandatory AI disclosure.** Every call opens with a fixed greeting (`agent.greeting`) that states the caller is
-talking to an AI, not a human. It is seeded into session memory so the agent never re-introduces itself. If asked
-"are you human?" mid-call, the agent must say it is an AI.
+**Voice and introduction.** The agent speaks like a polished, well-educated banker: polite, succinct (usually under
+25 words a turn, 40 at most) and free of filler. Every call opens with a fixed greeting (`agent.greeting`): the
+agent's name, HDFC Bank credit cards, and the language question. It does not volunteer that it is an AI, but if a
+customer sincerely asks whether they are talking to a person or a bot, it answers honestly in one sentence and
+carries on; it never claims to be human. Check your local rules on automated sales calls before going live.
 
 **Scenarios covered:**
 
 | Scenario | How |
 |---|---|
-| Pitch based on needs and profile | 2–4 discovery questions (spend, income, current card and its gap), a recap, then one card with a yearly rupee value net of fee; eligibility checked against income first |
+| Pitch based on needs and profile | Spending question first, at most one follow-up, then one card led by its hook, with a yearly rupee value net of fee; the income bar is stated if income is unknown |
 | Features, fees, rewards, eligibility | Curated catalog in the prompt (`data/catalog.json`, 20 cards) + live `read_hdfc_card_details` for detail |
 | Objections | Playbook for fee, existing card, debt fear, fraud, low score, paperwork, "let me think", competitor |
 | Capture interest | `start_application` (name, mobile, city, employment, income → reference `APP-…`) or `schedule_callback` (slot validation Mon–Sat 10:00–19:00 IST → reference `CB-…`, emailed invite) |
@@ -269,7 +272,7 @@ The overall score (0–100) is weighted to conversion, and compliance problems c
 | `GET` | `/api/health` | | models in use |
 | `GET` | `/api/voices` | | available voices |
 | `GET` | `/api/models` | | STT, LLM and TTS options with defaults |
-| `POST` | `/api/session` | `{voice, stt, llm, tts}` | `session_id`, AI-disclosure greeting text + MP3 (cached per voice) |
+| `POST` | `/api/session` | `{voice, stt, llm, tts}` | `session_id`, greeting text + MP3 (cached per voice) |
 | `POST` | `/api/turn` | multipart: `session_id`, `audio`, `voice`, `interrupted`, `heard_fraction`, `language` (optional STT hint), `turn_id` (idempotency), `stt`, `llm`, `tts` (optional model ids) | NDJSON stream, one event per line (below) |
 | `POST` | `/api/text` | `{session_id, text, language, voice, interrupted, heard_fraction, turn_id, llm, tts}` | same stream (typed fallback; still answered by voice) |
 | `POST` | `/api/session/end` | `{session_id}` | marks the call ended and grades it (the UI doesn't wait) |
@@ -330,7 +333,7 @@ docker run -p 8000:8000 --env-file .env card-agent`. The container honours `$POR
 - [ ] Rate limiting per IP/session (public page that spends API credits); consider CAPTCHA or OTP before long calls
 - [ ] Decide tracing and data-retention policy (OpenAI traces, SQLite transcripts); add a retention job
 - [ ] Data-residency review: audio goes to Sarvam (India), text to OpenAI
-- [ ] Legal sign-off on the AI disclosure wording, on recording/consent language, and on the persona's sales tactics
+- [ ] Legal sign-off on not opening with an AI disclosure (and the honest-if-asked rule), on recording/consent language, and on the persona's sales tactics
   against the bank's mis-selling policies (RBI fair-practices code)
 - [ ] Refresh card data on a schedule (`scripts/build_kb.py`) and re-curate `data/catalog.json`
 
@@ -340,7 +343,7 @@ docker run -p 8000:8000 --env-file .env card-agent`. The container honours `$POR
 
 | Path | What it is |
 |---|---|
-| `app/agent.py` | Persona and system prompt, AI-disclosure greeting, tools, parallel misuse classifier, streamed `{tone, language, text}` reply |
+| `app/agent.py` | Persona and system prompt, greeting, tools, parallel misuse classifier, streamed `{tone, language, text}` reply |
 | `app/models.py` | Model registry (STT, LLM, TTS), per-model settings, OpenAI speech clients |
 | `app/traces.py` | Call and turn traces for `/observe` (Redis or SQLite) |
 | `app/evaluator.py` | Post-call sales evaluation: criteria, structured output, grader prompt |

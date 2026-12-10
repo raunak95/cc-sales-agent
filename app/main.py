@@ -160,14 +160,14 @@ class NewSession(BaseModel):
 
 @app.post("/api/session")
 async def new_session(body: NewSession | None = None):
-    """Start a call: AI disclosure + introduction, spoken in the chosen voice."""
+    """Start a call: introduction + language question, spoken in the chosen voice."""
     body = body or NewSession()
     voice, name, _ = _persona(body.voice)
     tts = models.resolve_tts(body.tts)
     session_id = secrets.token_urlsafe(16)
     text = await agent.seed_greeting(session_id, name)
     if (tts, voice) not in _greeting_audio:
-        try:  # English disclosure + a Hindi line, each in its own language, joined into one clip
+        try:  # English introduction + a Hindi line, each in its own language, joined into one clip
             parts = await asyncio.gather(*(models.text_to_speech(tts, t, lang, voice, "warm")
                                            for t, lang in agent.greeting_parts(name)))
             _greeting_audio[(tts, voice)] = b"".join(parts)
