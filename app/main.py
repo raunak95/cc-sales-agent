@@ -10,6 +10,7 @@ import re
 import secrets
 import time
 from collections import OrderedDict
+from datetime import timedelta
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -22,6 +23,7 @@ from fastapi.staticfiles import StaticFiles  # noqa: E402
 from pydantic import BaseModel  # noqa: E402
 
 from . import agent, evaluator, leads, models, sarvam, speech_text, storage, traces  # noqa: E402
+from .voice import FILLERS, next_chunk as _next_chunk, persona as _persona, tts_language as _tts_language  # noqa: E402
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("app")
@@ -120,24 +122,11 @@ def _check_session(session_id: str) -> str:
     return session_id
 
 
-def _persona(voice: str | None) -> tuple[str, str, str]:
-    """(voice_id, agent_name, gender) for a requested voice."""
-    v = sarvam.resolve_voice(voice)
-    return v, v.capitalize(), sarvam.VOICES[v]["gender"]
-
-
-def _tts_language(text: str, declared: str | None, hint: str) -> str:
-    """Trust the script actually written; use the agent's declared language to split Hindi vs Marathi (both Devanagari)."""
-    lang = sarvam.detect_tts_language(text, declared or hint)
-    if declared in ("hi-IN", "mr-IN") and lang in ("hi-IN", "mr-IN"):
-        return declared
-    return lang
-
-
 @app.get("/api/health")
 async def health():
     return {"ok": True, "llm": models.DEFAULT_LLM, "stt": models.resolve_stt(None), "tts": models.resolve_tts(None),
-            "guardrail": agent.GUARDRAIL_MODEL, "evaluator": evaluator.EVAL_MODEL, "storage": storage.backend()}
+            "guardrail": agent.GUARDRAIL_MODEL, "evaluator": evaluator.EVAL_MODEL, "storage": storage.backend(),
+            "livekit": _livekit_config() is not None}
 
 
 @app.get("/api/models")
@@ -188,41 +177,6 @@ async def new_session(body: NewSession | None = None):
     }
 
 
-# Only cut where whitespace follows: a "." at the end of the streamed text so far may be a decimal ("2." of "2.5").
-# Whatever is left when the reply ends is flushed as the last chunk.
-_SENTENCE_END = re.compile(r"[.!?।॥](?=\s)")
-_CLAUSE_END = re.compile(r"[.!?।॥,;:—](?=\s)")
-
-
-def _next_chunk(buf: str, first: bool) -> int:
-    """Index to cut a speakable chunk from the streamed text, or 0 to wait for more.
-
-    TTS time grows with text length (Sarvam: ~0.3 s for 4 words, ~0.6 s for 10, ~1.2 s for 25), so the first chunk
-    is cut at the first clause boundary (a comma is enough) to get audio out fast. While it plays, the rest is
-    synthesised one sentence at a time, each ready before the previous one ends.
-    """
-    if first:
-        for m in _CLAUSE_END.finditer(buf):
-            if m.end() >= 12:
-                return m.end()
-        if len(buf) > 70:                               # no boundary yet: cut at a word break
-            k = buf.rfind(" ", 30, 70)
-            return k + 1 if k > 0 else 0
-        return 0
-    for m in _SENTENCE_END.finditer(buf):
-        if m.end() >= 40:
-            return m.end()
-    if len(buf) > 160:                                  # very long sentence: cut at a clause boundary
-        k = max(buf.rfind(", ", 0, 160), buf.rfind("; ", 0, 160))
-        return k + 1 if k > 60 else 0
-    return 0
-
-
-# Spoken while a tool call runs, so the caller isn't left in silence. Cached per voice and language.
-FILLERS = {
-    "en-IN": {"female": "One moment, let me check that.", "male": "One moment, let me check that."},
-    "hi-IN": {"female": "एक सेकंड, मैं चेक करती हूँ।", "male": "एक सेकंड, मैं चेक करता हूँ।"},
-}
 _filler_cache: dict[tuple[str, str, str, str], bytes] = {}
 
 
@@ -231,6 +185,44 @@ async def _filler_audio(tts: str, phrase: str, language: str, voice: str) -> byt
     if key not in _filler_cache:
         _filler_cache[key] = await models.text_to_speech(tts, phrase, language, voice, "neutral")
     return _filler_cache[key]
+
+
+class LiveKitCall(NewSession):
+    pause: str | None = None      # short | normal | long: how long to wait before replying
+
+
+def _livekit_config() -> tuple[str, str, str] | None:
+    url, key, secret = os.getenv("LIVEKIT_URL"), os.getenv("LIVEKIT_API_KEY"), os.getenv("LIVEKIT_API_SECRET")
+    return (os.getenv("LIVEKIT_PUBLIC_URL") or url, key, secret) if url and key and secret else None
+
+
+@app.post("/api/livekit/session")
+async def livekit_session(body: LiveKitCall | None = None):
+    """Start a call over LiveKit: a room per call, a token for the caller, and our voice worker dispatched into it.
+
+    The worker (app/voice_worker.py) speaks the greeting, so nothing is synthesised here."""
+    from livekit import api   # optional dependency: only needed for LiveKit calls
+
+    cfg = _livekit_config()
+    if cfg is None:
+        raise HTTPException(503, "LiveKit is not configured: set LIVEKIT_URL, LIVEKIT_API_KEY and LIVEKIT_API_SECRET")
+    url, key, secret = cfg
+    body = body or LiveKitCall()
+    voice, name, _ = _persona(body.voice)
+    session_id = secrets.token_urlsafe(16)
+    chosen = {"stt": models.resolve_stt(body.stt), "llm": models.resolve_llm(body.llm), "tts": models.resolve_tts(body.tts)}
+    await traces.start_call(session_id, voice=voice, agent_name=name, greeting=agent.greeting(name), models=chosen,
+                            transport="livekit")
+    meta = json.dumps({"voice": voice, "pause": body.pause or "normal", **chosen})
+    token = (api.AccessToken(key, secret)
+             .with_identity(f"caller-{session_id[:8]}").with_name("Caller").with_ttl(timedelta(hours=1))
+             .with_grants(api.VideoGrants(room_join=True, room=session_id, can_publish=True, can_subscribe=True,
+                                          can_publish_data=True))
+             .with_room_config(api.RoomConfiguration(agents=[
+                 api.RoomAgentDispatch(agent_name=os.getenv("LIVEKIT_AGENT_NAME", "card-agent"), metadata=meta)]))
+             .to_jwt())
+    return {"session_id": session_id, "url": url, "token": token, "voice": voice, "agent_name": name,
+            "tts_fallback": models.tts_fallback_active(body.tts)}
 
 
 class Prefs(BaseModel):

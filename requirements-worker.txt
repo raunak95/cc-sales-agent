@@ -1,0 +1,6 @@
+# The LiveKit voice worker (app/voice_worker.py): everything the web app needs, plus LiveKit Agents with the
+# Silero voice-activity detector and the multilingual end-of-turn model. Too large for a serverless function:
+# run it as a long-lived process (Render background worker, Fly, a VM, or LiveKit Cloud agent hosting).
+-r requirements.txt
+livekit-agents[silero,turn-detector]==1.9.1
+numpy

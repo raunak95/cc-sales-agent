@@ -759,3 +759,5 @@ async def respond_stream(
         finally:
             if not guard.done():
                 guard.cancel()
+            if not result.is_complete:   # the consumer stopped early (LiveKit cancelled the reply): stop the run too
+                result.cancel()

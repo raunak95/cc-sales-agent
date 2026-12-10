@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 420" width="1000" height="420" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <title>Voice sales agent on LiveKit: one turn, stage by stage, with measured latency</title>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#C4C4BE"/>
+    </marker>
+    <style>
+      .box   { fill: #FFFFFF; stroke: #D6D6D0; stroke-width: 2; }
+      .hot   { fill: #E8EFF9; stroke: #3B73D4; stroke-width: 2.5; }
+      .line  { stroke: #C4C4BE; stroke-width: 2; fill: none; }
+      .group { fill: none; stroke: #D6D6D0; stroke-width: 1.5; stroke-dasharray: 6 5; }
+      .t     { font-size: 17px; font-weight: 700; fill: #1A1A1A; text-anchor: middle; }
+      .s     { font-size: 13.5px; fill: #555555; text-anchor: middle; }
+      .cap   { font-size: 13.5px; fill: #555555; }
+      .lab   { font-size: 12.5px; font-weight: 600; fill: #777777; letter-spacing: 0.04em; }
+    </style>
+  </defs>
+
+  <rect width="1000" height="420" fill="#FFFFFF"/>
+
+  <!-- Everything inside the dashed frame runs in the LiveKit Agents worker (app/voice_worker.py) -->
+  <rect class="group" x="204" y="10" width="788" height="334" rx="16"/>
+  <text class="lab" x="222" y="30">LIVEKIT AGENTS WORKER</text>
+
+  <!-- Top row: one turn, left to right -->
+  <rect class="box" x="18"  y="44" width="180" height="96" rx="14"/>
+  <text class="t" x="108" y="76">Browser</text>
+  <text class="s" x="108" y="100">LiveKit client, WebRTC</text>
+  <text class="s" x="108" y="120">echo-cancelled mic</text>
+
+  <rect class="hot" x="214" y="44" width="180" height="96" rx="14"/>
+  <text class="t" x="304" y="76">Endpointing</text>
+  <text class="s" x="304" y="100">Silero VAD + turn model</text>
+  <text class="s" x="304" y="120">0.7–1.2 s, barge-in</text>
+
+  <rect class="box" x="410" y="44" width="180" height="96" rx="14"/>
+  <text class="t" x="500" y="76">Saaras STT</text>
+  <text class="s" x="500" y="100">each speech segment</text>
+  <text class="s" x="500" y="120">0.2–0.35 s</text>
+
+  <rect class="box" x="606" y="44" width="180" height="96" rx="14"/>
+  <text class="t" x="696" y="76">Agent + LLM</text>
+  <text class="s" x="696" y="100">Agents SDK, gpt-5.6-luna</text>
+  <text class="s" x="696" y="120">1.0–1.4 s to first words</text>
+
+  <rect class="box" x="802" y="44" width="180" height="96" rx="14"/>
+  <text class="t" x="892" y="76">Bulbul TTS</text>
+  <text class="s" x="892" y="100">voiced clause by clause</text>
+  <text class="s" x="892" y="120">0.3–0.6 s first clip</text>
+
+  <line class="line" x1="198" y1="92" x2="212" y2="92" marker-end="url(#arrow)"/>
+  <line class="line" x1="394" y1="92" x2="408" y2="92" marker-end="url(#arrow)"/>
+  <line class="line" x1="590" y1="92" x2="604" y2="92" marker-end="url(#arrow)"/>
+  <line class="line" x1="786" y1="92" x2="800" y2="92" marker-end="url(#arrow)"/>
+
+  <!-- Tools, called by the agent -->
+  <line class="line" x1="696" y1="142" x2="696" y2="222" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
+  <rect class="hot" x="546" y="224" width="300" height="104" rx="14"/>
+  <text class="t" x="696" y="258">Tools: catalog, FAQ, leads</text>
+  <text class="s" x="696" y="283">pitches answered from the prompt</text>
+  <text class="s" x="696" y="305">lookup adds ~1.5–2 s, "one moment" first</text>
+
+  <!-- Return path to the caller -->
+  <polyline class="line" points="892,140 892,398 108,398 108,144" marker-end="url(#arrow)"/>
+  <text class="cap" x="150" y="386">audio streams back over WebRTC · end of speech to first audio ~3–4 s, ~5 s with a lookup</text>
+</svg>

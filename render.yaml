@@ -23,3 +23,43 @@ services:
         sync: false
       - key: ADMIN_TOKEN
         generateValue: true
+      - key: LIVEKIT_URL            # e.g. wss://<project>.livekit.cloud
+        sync: false
+      - key: LIVEKIT_API_KEY
+        sync: false
+      - key: LIVEKIT_API_SECRET
+        sync: false
+      - key: REDIS_URL              # shared by the web app and the worker (memory, traces, leads)
+        sync: false
+
+  # The LiveKit voice worker: joins each call's room and runs turn detection, the agent and the voice.
+  - type: worker
+    name: hdfc-card-voice-worker
+    runtime: docker
+    plan: standard
+    dockerCommand: python -m livekit.agents start app/voice_worker.py
+    envVars:
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: SARVAM_API_KEY
+        sync: false
+      - key: OPENAI_MODEL
+        value: gpt-5.6-luna
+      - key: SALES_TEAM_EMAIL
+        value: raunak95@gmail.com
+      - key: SMTP_HOST
+        value: smtp.gmail.com
+      - key: SMTP_PORT
+        value: "587"
+      - key: SMTP_USER
+        sync: false
+      - key: SMTP_PASSWORD
+        sync: false
+      - key: LIVEKIT_URL
+        sync: false
+      - key: LIVEKIT_API_KEY
+        sync: false
+      - key: LIVEKIT_API_SECRET
+        sync: false
+      - key: REDIS_URL
+        sync: false

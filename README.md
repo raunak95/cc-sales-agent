@@ -2,13 +2,14 @@
 
 A browser-based, real-time voice agent that sells HDFC Bank credit cards. A customer opens the page, taps the mic and
 talks. The agent introduces itself, asks about spending, pitches the best-fit card, handles objections, answers
-FAQs, and closes by starting an application or booking a specialist callback. Customers can tap the mic to
-interrupt it, in English, Hindi or other major Indian languages.
+FAQs, and closes by starting an application or booking a specialist callback, in English, Hindi or other major Indian
+languages. Voice runs over LiveKit (WebRTC): customers just talk, and can interrupt by talking over the agent or
+tapping the mic.
 
 Every call is traced (each STT, LLM, tool, safety-check and TTS step, with timings and token usage) and, once it
 ends, graded by a separate evaluator LLM on sales effectiveness. Both are on the **observability page** at
 `/observe`. The speech-to-text, LLM and text-to-speech models can each be switched from the UI (Sarvam or OpenAI for
-speech, any of several OpenAI models for the agent), even mid-call.
+speech, any of several OpenAI models for the agent), per call.
 
 This README is written for forward-deployed engineers and deployment strategists: what runs where, which vendor
 service does what, what it costs in latency, and what to change for a customer deployment.
@@ -17,42 +18,50 @@ service does what, what it costs in latency, and what to change for a customer d
 
 ## 1. Architecture at a glance
 
-**In short.** The browser does the listening. It records the mic, decides when the customer has finished talking,
-and transcribes during that final pause. The server runs the conversation. The OpenAI Agents SDK streams a
-structured reply (`tone`, `language`, `text`) and calls tools for card details, the FAQ and lead capture. The reply
-is cut into short clauses, each voiced as soon as it is written, and streamed back as MP3 chunks that play in
-order. A safety classifier runs alongside every reply. Everything is traced, and a separate grader LLM scores the
-call after it ends, so neither adds delay to a turn. Speech runs on Sarvam (Indian languages and voices), with
-OpenAI as a switchable alternative and automatic fallback. All reasoning runs on OpenAI.
+**In short.** The browser joins a LiveKit room over WebRTC and publishes the microphone, with the browser's echo
+cancellation and noise suppression. A LiveKit Agents worker (`app/voice_worker.py`) joins the same room and runs the
+call: Silero voice-activity detection and LiveKit's multilingual turn-detector model decide when the caller has
+finished, each stretch of speech is transcribed, and the caller can interrupt at any time. The worker plugs our own
+pieces into LiveKit's pipeline. The sales agent is the OpenAI Agents SDK with tools, streaming a structured reply
+(`tone`, `language`, `text`). Speech goes through our model registry (Sarvam, with OpenAI as fallback). The reply is
+cut into clauses, each voiced as soon as it is written, and streamed back to the caller as audio with a live
+transcript. A safety classifier runs alongside every reply. Every turn is traced, and a separate grader LLM scores
+the call after it ends, so neither adds delay. The FastAPI app serves the page, creates a room and token for each
+call, and hosts `/observe`.
+
+![One turn, stage by stage, with measured latency. The blue stages are where most of the wait comes from.](docs/architecture.svg)
+
+The detailed flow:
 
 ```
- BROWSER (static/app.js)                        SERVER (FastAPI, app/)                          VENDORS
- ───────────────────────                        ──────────────────────                          ───────
- mic ─► AudioWorklet ─► 16 kHz PCM
-   │  end-of-turn: 1.4 s silence
-   │  (+1 s if the words trail off: "and…")
-   │
-   ├─ 0.35 s into the pause ──── audio ───────►  POST /api/stt ──► models.speech_to_text ───────►  Sarvam saaras:v4
-   │  (discarded if they speak again)                                                               (or OpenAI gpt-transcribe)
-   │
-   └─ pause over ───── transcript ───────────►  POST /api/turn  (NDJSON stream back)
-                                                  │
-                                                  ├─► agent.respond_stream (OpenAI Agents SDK)
-                                                  │     ├─ misuse classifier, in parallel ─────────►  OpenAI gpt-5.6-luna
-                                                  │     └─ sales agent, streamed ──────────────────►  OpenAI gpt-5.6-luna
-                                                  │           structured {tone, language, text}       (switchable in the UI)
-                                                  │           tools: card details, FAQ (BM25),
-                                                  │                  start_application, schedule_callback
-                                                  │
-                                                  ├─► text cut into clauses ─► speech_text.speakable
-                                                  │     ("10X" → "ten X") ─► models.text_to_speech ──►  Sarvam bulbul:v4-flash
-                                                  │     one call per clause, in parallel                (or OpenAI gpt-4o-mini-tts)
- <audio> queue ◄─── MP3 chunks, in order ──────────┤
- tap mic = stop playback and listen               └─► traces.add_turn (after the audio is sent) ───►  Redis or SQLite
+ BROWSER (static/call.js)          LIVEKIT SERVER           VOICE WORKER (app/voice_worker.py)               VENDORS
+ ────────────────────────          ──────────────           ───────────────────────────────────              ───────
+ Start call ─► POST /api/livekit/session (FastAPI): room + caller token, worker dispatched with voice/models
+ join room (WebRTC) ◄────────────► room ◄─────────────────►  AgentSession
+ mic, echo-cancelled ─────────────► audio ────────────────►   Silero VAD (0.3 s silence ends a segment)
+                                                              ├─► CardSTT: each segment ─► models.speech_to_text ─►  Sarvam saaras:v4
+                                                              │                                                     (or OpenAI gpt-transcribe)
+                                                              ├─► turn detector (multilingual model, local):
+                                                              │     reply after 0.5 s if the words sound finished,
+                                                              │     up to 3 s if they trail off ("and…", "मतलब…")
+                                                              ├─► SalesAgent.llm_node ─► agent.respond_stream ─────►  OpenAI gpt-5.6-luna
+                                                              │     misuse classifier in parallel                   (Agents SDK, tools,
+                                                              │     tools: card details, FAQ (BM25),                 memory in Redis/SQLite)
+                                                              │            start_application, schedule_callback
+                                                              ├─► SalesAgent.tts_node: clause by clause,
+                                                              │     speech_text.speakable ─► models.text_to_speech ─►  Sarvam bulbul:v4-flash
+                                                              │                                                     (or OpenAI gpt-4o-mini-tts)
+ speaker ◄───────────────────────── audio ◄────────────────── ┤
+ live transcript ◄───────────────── lk.transcription ◄─────── ┤
+ talk over it / tap mic ─ RPC ────► "interrupt" ───────────►  └─► traces.add_turn (after the reply is spoken) ──►  Redis or SQLite
 
- End call ─────────────────────────────────────►  POST /api/session/end ─► evaluator.evaluate ──────►  OpenAI (grader LLM)
- /observe (admin token) ◄──── traces + evaluations ── GET /api/obs/calls…
+ End call ─► POST /api/session/end (FastAPI) ─► evaluator.evaluate ──────────────────────────────────────────────►  OpenAI (grader LLM)
+ /observe (admin token) ◄── traces + evaluations ── GET /api/obs/calls…
 ```
+
+If LiveKit isn't configured (no `LIVEKIT_URL`), the page falls back to the original HTTP pipeline (`static/app.js`,
+`/api/stt` + `/api/turn`): browser-side endpointing and NDJSON-streamed audio. It runs anywhere FastAPI does,
+including Vercel, and uses the same agent, models and traces.
 
 **Which model does what**
 
@@ -65,8 +74,8 @@ OpenAI as a switchable alternative and automatic fallback. All reasoning runs on
 | Call evaluation (after the call) | OpenAI `gpt-5.6-luna` at reasoning `medium` (`OPENAI_EVAL_MODEL`) | any OpenAI model, picked per evaluation on `/observe` | Thorough grading; it never runs during a call |
 | Fallback if Sarvam fails (out of credits, outage) | OpenAI `gpt-transcribe` and `gpt-4o-mini-tts` | `FALLBACK_STT` / `FALLBACK_TTS` | Keeps calls working; Sarvam is retried after 5 minutes |
 
-Conversation memory is server-side (Redis, or SQLite locally), keyed by a random session id; the browser holds only
-the id. One customer turn is 1 STT call, 2 or more LLM calls (the classifier and the agent, plus one per tool round
+Conversation memory is server-side (Redis, or SQLite locally), keyed by the session id, which is also the LiveKit
+room name; the browser holds only the id and its room token. One customer turn is 1 STT call, 2 or more LLM calls (the classifier and the agent, plus one per tool round
 trip) and 1 TTS call per clause.
 
 ---
@@ -111,6 +120,7 @@ https://docs.sarvam.ai/api/api-guides-tutorials/text-to-speech/voices) and a `v3
 |---|---|
 | hdfc.bank.in (public pages) | Source of card facts. Fetched live by the `read_hdfc_card_details` tool (6 h in-memory cache), with snapshots in `data/cards/` as fallback. |
 | SMTP (e.g. Gmail + App Password) | Emails a 15-minute calendar invite for each booked callback to `SALES_TEAM_EMAIL`. Its title, location and description carry the caller's name and mobile number. Sent in the background so the call isn't held up, and the result is saved on the lead (`email_status`). |
+| LiveKit (server + Agents 1.9) | Real-time voice transport (WebRTC), voice-activity detection (Silero), end-of-turn detection (multilingual turn-detector model, runs locally in the worker), interruptions, transcript streaming. Local: `livekit-server --dev`; production: LiveKit Cloud or self-hosted. |
 | SQLite | Sessions and leads. |
 | FastAPI + Uvicorn | API and static hosting. |
 
@@ -167,47 +177,53 @@ carries on; it never claims to be human. Check your local rules on automated sal
 
 ## 4. Voice UX and interruptions
 
-- **Capture:** an AudioWorklet streams raw mic frames (~21 ms). The browser downsamples to 16 kHz and encodes WAV
-  client-side, so there are no codec/MIME surprises across Chrome, Safari and Firefox. Trailing silence is trimmed
-  before upload (only 0.3 s is kept).
-- **End of turn:** the turn ends after a pause, set in Settings → "Pause before reply": short 0.9 s, normal 1.4 s
-  (default) or long 2.2 s. If the words so far trail off ("…and", "um", "because", "और", "लेकिन"), it waits 1 s
-  longer, so a pause to think doesn't cut the customer off. Tapping the mic sends at once. A turn is capped at 25 s.
-- **Early transcription:** 0.35 s into a pause, the audio so far is sent to `POST /api/stt`. If the customer stays
-  quiet, `/api/turn` is sent with that transcript, so STT is already done when the pause ends. If they speak again,
-  the request is cancelled and a new one starts at their next pause.
-- **Interrupting:** tap the mic while the agent is speaking. Playback stops at once, the mic opens, and the server
-  is told how much of the reply was heard (`heard_fraction`), so the agent knows what the customer missed. Voice
-  barge-in was removed: on laptop speakers the agent's own voice and room noise triggered it falsely.
+- **Transport:** the browser (`static/call.js`, using the LiveKit JS client) joins the call's room and publishes the
+  mic with echo cancellation, noise suppression and auto gain. The agent's audio plays from a WebRTC track, and the
+  transcript arrives on LiveKit's `lk.transcription` text streams, in step with the voice.
+- **End of turn:** Silero VAD ends a stretch of speech after 0.3 s of silence, and that stretch is transcribed.
+  LiveKit's multilingual turn-detector model then reads the transcript so far. If the words sound finished, the agent
+  replies after 0.5 s; if they trail off ("…and", "because", "मतलब"), it waits up to 3 s. Settings → "Pause before
+  reply" sets these to 0.4/2 s (short), 0.5/3 s (normal) or 1/4.5 s (long). A turn split by a pause reaches the
+  agent whole.
+- **Interrupting:** talk over the agent (0.6 s of speech counts as an interruption), or tap the mic. A tap sends an
+  `interrupt` RPC to the worker; in tests the agent stopped within 0.05 s. Echo cancellation keeps the agent's own
+  voice from interrupting it, which is why the earlier HTTP version had to drop voice barge-in. The agent is told
+  how much of its last reply the caller heard. If a reply is dropped because the caller kept talking, the agent run
+  is cancelled and the caller's words are removed from memory, so the next turn doesn't see them twice.
 - **Numbers in speech:** before TTS, `app/speech_text.py` rewrites English replies so numbers are said as words
-  ("10X" → "ten X", "10-digit" → "ten digit", "₹1,50,000" → "one lakh fifty thousand rupees", "5%" → "five
-  percent"). Mobile numbers are read digit by digit in groups ("nine eight seven six five, four three two one
-  zero"), and reference codes are spelled out. Sarvam otherwise reads "10X" as "one zero X". In other languages,
-  "10X" becomes "10 गुना" and the engine reads the numbers. The transcript on screen is unchanged; each TTS span on
-  `/observe` shows what was spoken.
-- **Network resilience:** each turn has a `turn_id`. The client times out after 30 s of silence from the server and
-  retries twice on network errors or 502/503/504. The server deduplicates by `turn_id`, so a retry never runs the
-  agent twice.
-- **Hands-free:** after the agent finishes, the mic reopens automatically.
-- **Tuning knobs:** the constants at the top of `static/app.js` (`PAUSES`, `TRAIL_MS`, `TRAILING`, `SPEC_MS`,
-  `TAIL_KEEP_MS`).
+  ("10X" → "ten X", "₹1,50,000" → "one lakh fifty thousand rupees", "5%" → "five percent"). Mobile numbers are read
+  digit by digit in groups, and reference codes are spelled out. The transcript on screen is unchanged; each TTS
+  span on `/observe` shows what was spoken.
+- **Typing:** the text box sends to the agent over the `lk.chat` topic and the agent answers aloud. If the mic is
+  blocked, the call continues by text.
+- **Warm-up:** while the 12-second greeting plays, the worker runs one throwaway agent turn, so the caller's first
+  turn doesn't pay for cold connections and an uncached prompt (3.9 s → 1.0 s to the agent's first words).
+- **HTTP fallback (no LiveKit):** the previous design. The browser decides the end of turn from silence (0.9–2.2 s),
+  transcribes during the pause, and is interrupted by tapping the mic. Its tuning knobs are at the top of
+  `static/app.js`.
 
 ---
 
-## 5. Latency budget (measured locally, India → vendor APIs)
+## 5. Latency budget (measured locally over LiveKit, India → vendor APIs)
 
-What the caller feels is the time from when they stop talking to the first audio of the reply.
+What the caller feels is the time from when they stop talking to the first audio of the reply. Measured with
+`scripts/livekit_call_test.py`, a scripted caller that joins the room and speaks, on Sarvam speech:
 
 | Stage | Typical | Notes |
 |---|---|---|
-| Pause before the turn ends | 1.4 s (0.9–2.2 s by setting) | Deliberate, so a pause to think isn't cut off |
-| STT | ~0–0.1 s after the pause | Runs during the pause. Sarvam takes 0.25–0.5 s and OpenAI `gpt-transcribe` 1–1.5 s, both hidden |
-| Agent to first clause | 0.8–1.3 s | Streamed. A tool call adds 2–3 s, covered by a spoken filler ("One moment, let me check that.") |
-| TTS, first clause | Sarvam ~0.3 s; OpenAI ~1–1.2 s | The first clip is cut at the first comma: Sarvam takes ~0.3 s for 4 words against ~1.2 s for 25 |
-| **End of the pause to first audio** | **~1.5–2 s on Sarvam; ~2.5 s on OpenAI TTS** | |
+| End of turn | 0.7–1.2 s | 0.3 s of silence ends the speech segment, it is transcribed, then the turn detector decides. Longer when the words trail off |
+| STT | 0.2–0.35 s | Sarvam, per speech segment; it runs inside the end-of-turn wait |
+| Agent to first words | 1.0–1.4 s | Streamed. A tool call adds ~1.5–2 s, covered by "One moment, let me check that." |
+| TTS, first clip | 0.3–0.6 s | The first clip is cut at the first comma |
+| **End of speech to first audio** | **~3–4 s; ~5 s with a lookup** | Measured at the test caller, including WebRTC transport |
 
 **What was done for latency, and why:**
-- **Early STT:** transcription moved inside the end-of-turn pause (§4). It was added after the pause before, which
+- **Turn detection by model, not just silence:** replies come sooner when the words sound finished, and wait
+  longer when they trail off.
+- **Warm-up during the greeting:** see §4. It cut the first turn from ~7 s to ~3 s.
+- **No buffering before TTS:** LiveKit's default markdown filter held text back (the "one moment" filler started
+  1.2 s late), so it is off; replies are plain spoken text.
+- **Early STT (HTTP fallback):** transcription moved inside the end-of-turn pause (§4). It was added after the pause before, which
   cost 0.3–0.5 s on Sarvam and 1–2 s on OpenAI STT.
 - **Short first clip:** TTS time grows with text length. Audio now starts after the first clause instead of the
   first sentence, and later sentences are voiced in parallel while it plays.
@@ -222,11 +238,13 @@ What the caller feels is the time from when they stop talking to the first audio
   rate, preprocessing) make no measurable difference.
 
 **Next levers:**
-1. Host near the APIs and the callers: on Vercel, set the function region to Mumbai (`bom1`).
-2. Sarvam streaming TTS (`POST /text-to-speech/stream`, first byte ~0.38 s against ~0.6–0.8 s for a whole clip).
-   Using it needs progressive MP3 playback in the browser (MediaSource), which older iPhones don't support.
-3. Sarvam streaming STT (WebSocket), to transcribe while the caller is still talking. Vercel functions can't hold
-   WebSockets, so this needs a different host.
+1. Streaming STT (Sarvam's WebSocket API, as a streaming LiveKit STT) to transcribe while the caller is still
+   talking. The worker is long-running, so WebSockets are no longer a problem.
+2. Sarvam streaming TTS (first byte ~0.38 s against ~0.6–0.8 s for a whole clip). LiveKit plays PCM frames as they
+   arrive, so this no longer needs browser support.
+3. LiveKit preemptive generation (start the reply before the turn is final). It is off because a speculative run
+   would write to the agent's memory; it needs the memory write moved to the end of the turn.
+4. Host the worker near the APIs and the callers (Mumbai), and use LiveKit Cloud's nearest edge.
 
 ---
 
@@ -301,6 +319,9 @@ The overall score (0–100) is weighted to conversion, and compliance problems c
 | `CALLBACK_MINUTES` | `15` | Length of the callback slot in the calendar invite |
 | `SMTP_HOST` / `SMTP_PORT` / `SMTP_USER` / `SMTP_PASSWORD` / `SMTP_FROM` | Gmail, 587 | For Gmail: `SMTP_USER` is the Gmail address and `SMTP_PASSWORD` is a 16-character App Password (Google Account → Security → App passwords; needs 2-Step Verification). Without both, callbacks are saved but not emailed, and the lead's `email_status` names the missing setting. Check with `python scripts/test_invite.py` |
 | `ADMIN_TOKEN` | — | Any secret string; protects `/observe` and `GET /api/leads?token=…`. Use a long random value in production |
+| `LIVEKIT_URL` / `LIVEKIT_API_KEY` / `LIVEKIT_API_SECRET` | — | LiveKit server and credentials, used by the web app (tokens) and the worker. Locally `ws://localhost:7880`, `devkey`, `secret` (the `livekit-server --dev` defaults). Unset: the page uses the HTTP fallback |
+| `LIVEKIT_PUBLIC_URL` | = `LIVEKIT_URL` | The URL browsers connect to, if it differs from the one the servers use |
+| `LIVEKIT_AGENT_NAME` | `card-agent` | Name the worker registers under; the web app dispatches calls to it |
 | `REDIS_URL` (or `KV_URL`) | — | Store conversation memory and leads in Redis. **Required on Vercel / any multi-instance host** |
 | `SESSION_TTL_SECONDS` | `604800` | Expiry for Redis conversation memory (7 days) |
 | `DATA_DIR` | `./data` (`/tmp/cc-sales-agent` on Vercel) | SQLite location when Redis isn't configured (mount a volume in production) |
@@ -315,7 +336,8 @@ The overall score (0–100) is weighted to conversion, and compliance problems c
 | `GET` | `/api/health` | | models in use |
 | `GET` | `/api/voices` | | available voices |
 | `GET` | `/api/models` | | STT, LLM and TTS options with defaults |
-| `POST` | `/api/session` | `{voice, stt, llm, tts}` | `session_id`, greeting text + MP3 (cached per voice) |
+| `POST` | `/api/livekit/session` | `{voice, pause, stt, llm, tts}` | `{session_id, url, token, agent_name}`: a LiveKit room for the call and a token to join it; the voice worker is dispatched into the room with the chosen voice and models |
+| `POST` | `/api/session` | `{voice, stt, llm, tts}` | HTTP fallback: `session_id`, greeting text + MP3 (cached per voice) |
 | `POST` | `/api/stt` | multipart: `session_id`, `audio`, `language`, `stt` | `{transcript, language, stt_ms, model}`. Early transcription during the pause |
 | `POST` | `/api/turn` | multipart: `session_id`, then either `audio` or `transcript` + `transcript_language` (from `/api/stt`), plus `voice`, `interrupted`, `heard_fraction`, `language` (optional STT hint), `turn_id` (idempotency), `stt`, `llm`, `tts` (optional model ids), `pause_ms`, `stt_ms`, `stt_wait_ms` (browser timings, for traces) | NDJSON stream, one event per line (below) |
 | `POST` | `/api/text` | `{session_id, text, language, voice, interrupted, heard_fraction, turn_id, llm, tts}` | same stream (typed fallback; still answered by voice) |
@@ -326,7 +348,8 @@ The overall score (0–100) is weighted to conversion, and compliance problems c
 | `GET` | `/api/obs/prompt` | header `X-Admin-Token` | the live system prompt |
 | `GET` | `/api/leads?token=` | | captured applications and callbacks |
 
-Turn events: `transcript` {transcript, language} → `reply_start` {tone, language} → `text` {text} (deltas) and
+`/api/stt`, `/api/turn` and `/api/text` are the HTTP fallback (used when LiveKit isn't configured, and handy for
+typed tests). Turn events: `transcript` {transcript, language} → `reply_start` {tone, language} → `text` {text} (deltas) and
 `audio` {seq, text, audio: base64 MP3} (one per sentence; a filler may come first) → `done` {reply, tone,
 reply_language, guardrail_blocked, timings}. Also `empty` (no speech), `retract` (the classifier flagged a reply
 already being spoken: drop its audio and text) and `error` {detail}. Each turn runs as a server-side job keyed by
@@ -340,18 +363,55 @@ The UI shows "Replied in X s" (end of the caller's turn to first audio), with th
 
 ## 9. Run locally
 
+Three processes: the LiveKit server, the web app and the voice worker.
+
 ```bash
-uv venv --python 3.12 .venv && uv pip install -r requirements.txt
-cp .env.example .env          # fill OPENAI_API_KEY and SARVAM_API_KEY
+brew install livekit                       # LiveKit server (Linux: curl -sSL https://get.livekit.io | bash)
+uv venv --python 3.12 .venv && uv pip install -r requirements-worker.txt
+.venv/bin/python -m livekit.agents download-files   # the turn-detector and VAD models, once
+cp .env.example .env                       # fill OPENAI_API_KEY and SARVAM_API_KEY; LIVEKIT_* are set for local dev
+```
+
+Then, in three terminals:
+
+```bash
+livekit-server --dev
+```
+
+```bash
 .venv/bin/uvicorn app.main:app --reload --port 8000
 ```
 
-Open http://localhost:8000. The mic requires `localhost` or HTTPS. `--reload` watches code, not `.env`: restart
-after changing environment variables.
+```bash
+.venv/bin/python -m livekit.agents start app/voice_worker.py --dev
+```
+
+Open http://localhost:8000. The mic requires `localhost` or HTTPS. Restart after changing `.env`. To test a whole
+call without a mic, run a scripted caller (it speaks each line, prints the transcript and the delay to each reply;
+a line starting with `!` interrupts the previous reply):
+
+```bash
+APP_URL=http://127.0.0.1:8000 .venv/bin/python scripts/livekit_call_test.py "English please." "Mostly Swiggy, about eight thousand a month." "!Wait, mostly Amazon actually."
+```
+
+Without LiveKit (HTTP fallback only): `uv pip install -r requirements.txt`, leave `LIVEKIT_URL` unset, and run just
+uvicorn.
 
 ---
 
 ## 10. Deploy
+
+**With LiveKit (recommended):** three parts.
+1. **LiveKit server:** create a LiveKit Cloud project (or self-host `livekit-server`). Its URL, API key and secret
+   go into `LIVEKIT_URL`, `LIVEKIT_API_KEY` and `LIVEKIT_API_SECRET` for both services below.
+2. **Web app** (FastAPI): any host, Vercel included. It only serves the page, issues room tokens and hosts `/observe`.
+3. **Voice worker:** a long-running process, which serverless can't host. `render.yaml` defines it as a Render
+   background worker from the same Docker image (`python -m livekit.agents start app/voice_worker.py`). Fly, a VM or
+   LiveKit Cloud's agent hosting work too. It needs `requirements-worker.txt` (LiveKit Agents, Silero, the turn
+   detector), and the image downloads the models at build time.
+
+Set `REDIS_URL` on both the web app and the worker: they are separate processes, and memory, traces and leads must be
+shared between them.
 
 **Render (Blueprint, included):** push to GitHub → Render → New → Blueprint → select the repo (`render.yaml`) → set
 `OPENAI_API_KEY`, `SARVAM_API_KEY`, `SMTP_USER`, `SMTP_PASSWORD` → open the `https://…onrender.com` URL.
@@ -398,8 +458,14 @@ docker run -p 8000:8000 --env-file .env card-agent`. The container honours `$POR
 | `app/storage.py` | Picks Redis (`REDIS_URL`) or SQLite for conversation memory and leads |
 | `app/leads.py` | Lead storage (Redis or SQLite), application emails and 15-minute callback invites over SMTP |
 | `scripts/test_invite.py` | Sends one sample callback invite to check the SMTP settings |
-| `app/main.py` | FastAPI routes, per-turn orchestration and timing |
-| `static/index.html`, `app.js`, `style.css` | Voice UI: AudioWorklet capture, WAV encoding, end-of-turn detection, early STT, tap-to-interrupt, visualizer, voice, pause and model pickers |
+| `app/voice_worker.py` | LiveKit voice worker: Silero VAD, turn detector, interruptions; plugs the agent, the STT/TTS registry and traces into LiveKit's pipeline |
+| `app/voice.py` | Clause-by-clause TTS chunking, voice personas, filler phrases (shared by both voice paths) |
+| `app/main.py` | FastAPI routes: LiveKit room tokens, the HTTP fallback's per-turn orchestration, observability |
+| `static/index.html`, `call.js`, `style.css` | Voice UI over LiveKit: joins the room, live transcript, interrupt, visualizer, voice, pause and model pickers |
+| `static/vendor/livekit-client-2.26.3.umd.js` | LiveKit browser client (from npm `livekit-client`) |
+| `static/app.js` | HTTP fallback client: AudioWorklet capture, WAV encoding, end-of-turn detection, early STT, tap-to-interrupt |
+| `scripts/livekit_call_test.py` | Scripted caller for end-to-end LiveKit tests: speaks lines, reports transcripts and reply latency |
+| `requirements-worker.txt` | Extra dependencies for the voice worker |
 | `static/observe.*` | Observability page: calls, evaluations, turn timelines |
 | `data/catalog.json` | Curated summary of 20 consumer cards (fees, waivers, benefits, eligibility) |
 | `data/cards/*.txt` | Snapshots of each card page |
@@ -408,12 +474,12 @@ docker run -p 8000:8000 --env-file .env card-agent`. The container honours `$POR
 
 ## 12. Known limitations
 
-- STT is batch, but it runs during the end-of-turn pause, so it rarely adds delay. Streaming STT would need a WebSocket host (§5).
+- STT is per speech segment, not streaming: each segment is transcribed after 0.3 s of silence. Streaming STT is the next latency lever (§5).
 - The classifier runs optimistically for messages without risky words. If it flags one of those, the caller may hear
   the first words of the agent's reply before the refusal replaces it. The agent's own prompt also refuses illegal
   use, so that reply is usually a refusal too.
-- End-of-turn detection is energy-based, with a word-based extension when the words trail off. A neural VAD or
-  turn-detection model (e.g. Silero in the browser) would cut pauses more precisely. Interrupting is tap-only by design.
+- The voice worker holds per-call state in memory, so a call can't move between worker processes mid-call (LiveKit
+  keeps a room on one worker). The scripted test caller is the end-to-end check; there is no automated test suite.
 - On Vercel without `REDIS_URL`, conversation memory lives in each instance's `/tmp`. A turn routed to a different
   or recycled instance loses the conversation so far. Set `REDIS_URL` for any shared deployment.
 - v4-flash personas exist only for some languages. Tamil, Telugu, Bengali and others use `bulbul:v3` with the same
