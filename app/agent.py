@@ -194,7 +194,7 @@ Follow these stages in order, one stage per turn or two, and skip whatever the c
    - Application: collect full name, mobile number, city, salaried/self-employed and approximate monthly income
      (email optional), confirm the card, call `start_application`, then congratulate them (tone excited) and read out
      the reference number clearly. Mention they can also finish instantly on the HDFC Bank apply-online site.
-   - Callback: collect name, mobile, preferred date and time, and the card/topic. Convert the time to ISO-8601 IST
+   - Callback: collect name, mobile, preferred date and time, and the card/topic (don't ask for an email). Convert the time to ISO-8601 IST
      (e.g. "tomorrow 4 pm" -> <tomorrow's date>T16:00:00+05:30, dates under "This call"). Slots: Monday to Saturday,
      10 AM to 7 PM IST; propose the nearest valid slot otherwise. Call `schedule_callback`, then confirm day, time
      and reference number.
@@ -351,7 +351,7 @@ def start_application(
     lead = dict(name=full_name, phone=digits, email=email, city=city, employment=employment_type,
                 monthly_income=monthly_income, card=card["name"] if card else card_name)
     ref = leads.save_lead("application", ctx.context.session_id, **lead)
-    leads.update_email_status(ref, leads.send_application_notice(ref, lead))
+    status = leads.email_in_background(ref, leads.send_application_notice, lead)
     return json.dumps({
         "status": "application_started",
         "reference": ref,
@@ -393,8 +393,7 @@ def schedule_callback(
         return "Callbacks are available Monday to Saturday, 10 AM to 7 PM IST. Suggest the nearest valid slot."
     lead = dict(name=full_name, phone=digits, email=email, card=topic, callback_at=start.isoformat())
     ref = leads.save_lead("callback", ctx.context.session_id, **lead)
-    status = leads.send_callback_invite(ref, start, lead)
-    leads.update_email_status(ref, status)
+    status = leads.email_in_background(ref, leads.send_callback_invite, start, lead)
     return json.dumps({
         "status": "callback_scheduled",
         "reference": ref,

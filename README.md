@@ -110,7 +110,7 @@ https://docs.sarvam.ai/api/api-guides-tutorials/text-to-speech/voices) and a `v3
 | Component | Purpose |
 |---|---|
 | hdfc.bank.in (public pages) | Source of card facts. Fetched live by the `read_hdfc_card_details` tool (6 h in-memory cache), with snapshots in `data/cards/` as fallback. |
-| SMTP (e.g. Gmail + App Password) | Emails a 30-minute `.ics` invite for each booked callback to `SALES_TEAM_EMAIL`. |
+| SMTP (e.g. Gmail + App Password) | Emails a 15-minute calendar invite for each booked callback to `SALES_TEAM_EMAIL`. Its title, location and description carry the caller's name and mobile number. Sent in the background so the call isn't held up, and the result is saved on the lead (`email_status`). |
 | SQLite | Sessions and leads. |
 | FastAPI + Uvicorn | API and static hosting. |
 
@@ -298,7 +298,8 @@ The overall score (0–100) is weighted to conversion, and compliance problems c
 | `FALLBACK_STT` / `FALLBACK_TTS` | `openai/gpt-transcribe` / `openai/gpt-4o-mini-tts` | Used when Sarvam fails (out of credits, auth, outage). The OpenAI voices are told to use an Indian accent but sound less Indian than Sarvam's; the UI shows a note while the backup voice is in use. Set to an empty value to turn the fallback off |
 | `FALLBACK_SECONDS` | `300` | How long to skip a failed provider before trying it again |
 | `SALES_TEAM_EMAIL` | `raunak95@gmail.com` | Callback invite recipient |
-| `SMTP_HOST` / `SMTP_PORT` / `SMTP_USER` / `SMTP_PASSWORD` / `SMTP_FROM` | Gmail, 587 | Without SMTP, callbacks are saved but not emailed |
+| `CALLBACK_MINUTES` | `15` | Length of the callback slot in the calendar invite |
+| `SMTP_HOST` / `SMTP_PORT` / `SMTP_USER` / `SMTP_PASSWORD` / `SMTP_FROM` | Gmail, 587 | For Gmail: `SMTP_USER` is the Gmail address and `SMTP_PASSWORD` is a 16-character App Password (Google Account → Security → App passwords; needs 2-Step Verification). Without both, callbacks are saved but not emailed, and the lead's `email_status` names the missing setting. Check with `python scripts/test_invite.py` |
 | `ADMIN_TOKEN` | — | Any secret string; protects `/observe` and `GET /api/leads?token=…`. Use a long random value in production |
 | `REDIS_URL` (or `KV_URL`) | — | Store conversation memory and leads in Redis. **Required on Vercel / any multi-instance host** |
 | `SESSION_TTL_SECONDS` | `604800` | Expiry for Redis conversation memory (7 days) |
@@ -395,7 +396,8 @@ docker run -p 8000:8000 --env-file .env card-agent`. The container honours `$POR
 | `app/kb.py` | Card catalog, live/snapshot card pages, FAQ search (BM25) |
 | `app/hdfc_scraper.py` | Fetches and cleans hdfc.bank.in card pages |
 | `app/storage.py` | Picks Redis (`REDIS_URL`) or SQLite for conversation memory and leads |
-| `app/leads.py` | Lead storage (Redis or SQLite), application and callback emails (`.ics` invite) over SMTP |
+| `app/leads.py` | Lead storage (Redis or SQLite), application emails and 15-minute callback invites over SMTP |
+| `scripts/test_invite.py` | Sends one sample callback invite to check the SMTP settings |
 | `app/main.py` | FastAPI routes, per-turn orchestration and timing |
 | `static/index.html`, `app.js`, `style.css` | Voice UI: AudioWorklet capture, WAV encoding, end-of-turn detection, early STT, tap-to-interrupt, visualizer, voice, pause and model pickers |
 | `static/observe.*` | Observability page: calls, evaluations, turn timelines |
