@@ -53,18 +53,27 @@ def _stt_mime(content_type: str | None) -> str:
     return base if base in STT_MIME_TYPES else "application/octet-stream"
 
 
-async def speech_to_text(audio: bytes, filename: str, content_type: str) -> tuple[str, str]:
-    """Transcribe audio (webm/ogg/wav/mp3... under 30 s). Returns (transcript, language_code)."""
+STT_LANGS = TTS_LANGS | {"as-IN", "ur-IN", "ne-IN"}
+
+
+async def speech_to_text(audio: bytes, filename: str, content_type: str,
+                         language: str | None = None) -> tuple[str, str]:
+    """Transcribe audio (webm/ogg/wav/mp3... under 30 s). Returns (transcript, language_code).
+
+    `language` is the call's chosen language once known (better accuracy on short answers like a city name);
+    otherwise Sarvam auto-detects.
+    """
     resp = await client().post(
         "/speech-to-text",
         headers=_headers(),
         files={"file": (filename, audio, _stt_mime(content_type))},
-        data={"model": STT_MODEL, "mode": "transcribe", "language_code": "unknown"},
+        data={"model": STT_MODEL, "mode": "transcribe",
+              "language_code": language if language in STT_LANGS else "unknown"},
     )
     if resp.status_code != 200:
         raise SarvamError(f"STT failed ({resp.status_code}): {resp.text[:1000]}")
     body = resp.json()
-    return (body.get("transcript") or "").strip(), body.get("language_code") or "en-IN"
+    return (body.get("transcript") or "").strip(), body.get("language_code") or language or "en-IN"
 
 
 # Unicode script ranges -> TTS language, so the voice matches the language the agent replied in.

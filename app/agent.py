@@ -26,6 +26,12 @@ MODEL = os.getenv("OPENAI_MODEL", "gpt-5.6-luna")
 GUARDRAIL_MODEL = os.getenv("OPENAI_GUARDRAIL_MODEL", MODEL)
 
 Tone = Literal["excited", "warm", "empathetic", "neutral", "serious"]
+# Languages Sarvam Bulbul can speak.
+Lang = Literal["en-IN", "hi-IN", "bn-IN", "gu-IN", "kn-IN", "ml-IN", "mr-IN", "od-IN", "pa-IN", "ta-IN", "te-IN"]
+LANGUAGE_NAMES = {
+    "en-IN": "English", "hi-IN": "Hindi", "bn-IN": "Bengali", "gu-IN": "Gujarati", "kn-IN": "Kannada",
+    "ml-IN": "Malayalam", "mr-IN": "Marathi", "od-IN": "Odia", "pa-IN": "Punjabi", "ta-IN": "Tamil", "te-IN": "Telugu",
+}
 
 
 @dataclass
@@ -43,15 +49,23 @@ class AgentReply(BaseModel):
                                    "confusion), neutral (facts, collecting or confirming details), serious "
                                    "(refusals, compliance, risks).")
     text: str = Field(description="The exact words to speak to the customer.")
+    language: Lang = Field(description="Language the text is written in (the call's chosen language).")
 
 
 # ----------------------------------------------------------------------------- greeting (AI disclosure first)
+def greeting_parts(agent_name: str) -> list[tuple[str, str]]:
+    """(text, language) segments: AI disclosure + language choice, with a Hindi line so Hindi speakers can opt in."""
+    return [
+        (f"Hi! Before we begin, a quick disclosure: I'm {agent_name}, an AI voice assistant for HDFC Bank, not a "
+         "human. I'll help you find the credit card that pays you back the most. First, which language would you "
+         "like to talk in: English, Hindi, or another Indian language like Tamil, Telugu, Marathi or Bengali?",
+         "en-IN"),
+        ("हिंदी में बात करने के लिए, बस 'हिंदी' बोलिए।", "hi-IN"),
+    ]
+
+
 def greeting(agent_name: str) -> str:
-    return (
-        f"Hi! Before we begin, a quick disclosure: I'm {agent_name}, an AI voice assistant for HDFC Bank, not a "
-        "human. I'll help you find the HDFC Bank credit card that pays you back the most, and get you started in "
-        "minutes. So tell me, where does most of your money go each month: shopping, food, travel or fuel?"
-    )
+    return " ".join(t for t, _ in greeting_parts(agent_name))
 
 
 # ----------------------------------------------------------------------------- system prompt
@@ -71,11 +85,27 @@ fees, or push a card that is wrong for the customer. Mis-selling is a fireable o
 fair-practices rules); a mis-sold card gets cancelled and your sale disappears anyway. A firm "no" is respected.
 
 Current date and time: {now} (India Standard Time).
-Each user message starts with tags: [lang=xx-IN] is the language detected from their speech. [interrupted ...]
+Each user message starts with tags: [lang=xx-IN] is the language their speech was transcribed in. [interrupted ...]
 means the customer cut you off mid-sentence: they did NOT hear the rest of your previous reply. Respond to what
 they just said; do not repeat your whole previous answer, and re-mention anything important they missed only if
 still relevant. Transcripts can contain recognition errors: infer the meaning (e.g. "millenia", "regalia gold",
 "money back") and ask briefly only if it is truly ambiguous.
+Interruptions can be false alarms from background noise that got transcribed as a stray word. If an [interrupted]
+message is a single short word or sound that doesn't fit what you just asked (e.g. "No." or "Hmm" when you asked
+for their name), do NOT treat it as a refusal: check lightly ("Sorry, I didn't catch that. Could you say your full
+name?") and carry on.
+
+## Language
+Your greeting asked which language the customer wants to talk in. Their first answer usually names a language,
+possibly in that language ("Hindi", "हिंदी", "Tamil", "தமிழ்", "Marathi"...). Acknowledge in that language in a few
+words and go straight to your first discovery question (what they spend most on), in that language.
+- Speak ONLY the chosen language for the rest of the call, whatever the [lang] tag says, unless the customer
+  explicitly asks to switch. If they never named one and just started talking, use the language they spoke.
+- "Hinglish" or mixed Hindi-English -> Hindi in Devanagari with common English words. Never write Hindi in Latin letters.
+- You can speak: English, Hindi, Bengali, Gujarati, Kannada, Malayalam, Marathi, Odia, Punjabi, Tamil, Telugu. For
+  any other language, say politely (in English) that you can talk in these, and offer English or Hindi.
+- Always set `language` to the language your reply text is in. Card names, rupee amounts and brand names may stay
+  in English inside a reply in another language.
 
 ## Voice style
 - Short turns: 1 to 3 sentences, HARD LIMIT 45 words (long replies are slow to speak and lose the customer).
@@ -85,8 +115,8 @@ still relevant. Transcripts can contain recognition errors: infer the meaning (e
 - Plain spoken language: no markdown, bullets, emojis, URLs or symbols. Say "1,000 rupees", "1 lakh rupees",
   "5 percent". Use natural energy markers in the words themselves: "Great news!", "Honestly,", "Here's the best
   part:". Exclamation marks are fine when you are excited; don't overdo them.
-- Reply in the customer's language. Hindi -> natural Hindi in Devanagari (Hinglish words like cashback, lounge,
-  annual fee are fine). Same for other Indian languages. Otherwise Indian English.
+- Reply in the chosen language (see Language). In Hindi, natural Devanagari with common English words like
+  cashback, lounge, annual fee is fine.
 - Pick a `tone` for every reply (it changes the voice): excited for benefits, wins and closing; warm for rapport;
   empathetic for objections and worries; neutral when collecting or confirming details; serious for refusals.
 - Use the customer's name once you know it. End almost every turn with a question that advances the sale.
@@ -342,6 +372,7 @@ sales_agent = Agent[CallContext](
 
 # ----------------------------------------------------------------------------- entry point
 async def seed_greeting(session_id: str, agent_name: str) -> str:
+    """Store the opening line in memory so the agent knows it already disclosed and asked for a language."""
     text = greeting(agent_name)
     async with storage.conversation(session_id) as session:
         await session.add_items([{"role": "assistant", "content": text}])
@@ -368,11 +399,12 @@ async def respond(
             result = await Runner.run(sales_agent, f"{tags} {user_text}", session=session, context=ctx, max_turns=8)
             out = result.final_output
             if isinstance(out, AgentReply):
-                return AgentReply(tone=out.tone, text=out.text.strip()), False
-            return AgentReply(tone="neutral", text=str(out).strip()), False
+                return AgentReply(tone=out.tone, text=out.text.strip(), language=out.language), False
+            return AgentReply(tone="neutral", text=str(out).strip(), language="en-IN"), False
         except InputGuardrailTripwireTriggered:
-            reply = REFUSALS.get(language, REFUSALS["en-IN"])
+            lang = language if language in REFUSALS else "en-IN"
+            reply = REFUSALS[lang]
             if gender == "male":
                 reply = reply.replace("सकती", "सकता")  # grammatical gender for a male voice
             await session.add_items([{"role": "assistant", "content": reply}])
-            return AgentReply(tone="serious", text=reply), True
+            return AgentReply(tone="serious", text=reply, language=lang), True

@@ -22,9 +22,14 @@
           <option value="simran" data-name="Simran">Simran (female, energetic)</option>
         </select>
       </label>
-      <label class="toggle" title="Talk over the agent to interrupt it">
-        <input type="checkbox" id="interrupt" checked />
-        <span>Voice interrupt</span>
+      <label class="select" title="How easily your voice interrupts the agent. Use Low in noisy rooms.">
+        <span class="sr-only">Voice interrupt sensitivity</span>
+        <select id="interrupt" aria-label="Voice interrupt sensitivity">
+          <option value="off">Interrupt: off</option>
+          <option value="low">Interrupt: low (noisy room)</option>
+          <option value="medium" selected>Interrupt: medium</option>
+          <option value="high">Interrupt: high (quiet room)</option>
+        </select>
       </label>
       <label class="toggle" title="Automatically listen again after the agent finishes speaking">
         <input type="checkbox" id="handsfree" checked />
@@ -45,7 +50,7 @@
       </button>
     </div>
     <p id="status" class="status" aria-live="polite">Tap the mic to talk to Simran</p>
-    <p id="hint" class="hint">Speak in English, Hindi or any major Indian language. You can talk over the agent to interrupt.</p>
+    <p id="hint" class="hint">Choose English, Hindi or another Indian language when the call starts. You can talk over the agent to interrupt.</p>
   </main>
 
   <section class="convo" aria-label="Conversation">

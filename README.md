@@ -100,7 +100,8 @@ talking to an AI, not a human. It is seeded into session memory so the agent nev
 | Capture interest | `start_application` (name, mobile, city, employment, income → reference `APP-…`) or `schedule_callback` (slot validation Mon–Sat 10:00–19:00 IST → reference `CB-…`, emailed invite) |
 | FAQ | `search_faq`: BM25 over `data/faq.json` (31 sample Q&As) + the FAQ sections of every card page |
 | Guardrails | Illegal-use classifier, no secrets (card no., CVV, OTP, PIN), no investment/tax advice, AI honesty |
-| Interruptions | The UI sends `interrupted=true` and `heard_fraction`; the agent is told the customer missed the rest of its last reply |
+| Language | The greeting (English, plus one Hindi line) asks which language to use. The agent then locks to that language and returns it in `AgentReply.language`, which drives TTS. The client sends it back as the STT `language_code`, so short answers like a city name are recognised in the right language |
+| Interruptions | The UI sends `interrupted=true` and `heard_fraction`; the agent is told the customer missed the rest of its last reply. A stray one-word interruption that doesn't fit the question ("No." when asked for a name) is treated as possible noise and checked, not taken as a refusal |
 
 ---
 
@@ -109,13 +110,20 @@ talking to an AI, not a human. It is seeded into session memory so the agent nev
 - **Capture:** an AudioWorklet streams raw mic frames (~21 ms). The browser downsamples to 16 kHz and encodes WAV
   client-side, so there are no codec/MIME surprises across Chrome, Safari and Firefox.
 - **Endpointing:** a turn ends after 1.0 s of silence (adaptive noise floor), or after 25 s.
-- **Barge-in:** while the agent is speaking, the mic stays open. At the start of each reply the client measures how
-  much of the agent's own audio leaks into the mic (`echoGain`), then triggers on ≥260 ms of speech above
-  `max(0.03, 3.5×noise floor, 2.2×echoGain×playback level)`. On trigger it stops playback and starts recording with
-  0.8 s of pre-roll so the first words aren't lost. Tapping the mic also interrupts. Both are toggleable in the UI.
+- **Barge-in:** while the agent is speaking, the mic stays open. Detection runs on a band-passed copy of the mic
+  signal (250 Hz to 3.8 kHz, which drops fan rumble, hum and hiss). At the start of each reply the client measures
+  how much of the agent's own audio leaks into the mic (`echoGain`). A frame counts as speech only if it is louder
+  than `max(minLevel, floorMul×noise floor, echoMul×echoGain×playback level)` **and** speech-like: spectral flatness
+  under 0.5, since steady noise has a flat spectrum. It must be sustained for `minMs`. The noise floor keeps adapting
+  during the agent's pauses. On trigger it stops playback and records with 0.8 s of pre-roll. If what follows is only
+  a blip (cough, door), playback resumes where it stopped and nothing is sent. Tapping the mic always interrupts.
+- **Interrupt sensitivity** (header select, saved per browser): `off`, `low` (noisy room: 650 ms, 6× floor),
+  `medium` (default: 450 ms, 4.5× floor), `high` (quiet room: 300 ms, 3.5× floor). The presets are `PRESETS` in `static/app.js`.
+- **Network resilience:** each turn has a `turn_id`. The client times out after 45 s and retries twice on network
+  errors or 502/503/504. The server deduplicates by `turn_id`, so a retry never runs the agent twice.
 - **Hands-free:** after the agent finishes, the mic reopens automatically.
-- **Tuning knobs:** the constants at the top of `static/app.js` (`SILENCE_MS`, `BARGE_MIN_MS`, `BARGE_GRACE_MS`, `PREROLL_MS`).
-  Headphones give the most reliable barge-in. On loud laptop speakers, raise `BARGE_MIN_MS` if the agent interrupts itself.
+- **Tuning knobs:** the constants at the top of `static/app.js` (`SILENCE_MS`, `PRESETS`, `FLATNESS_MAX`, `BARGE_GRACE_MS`, `PREROLL_MS`).
+  Headphones give the most reliable barge-in. On loud laptop speakers or in noisy rooms, use the `low` preset.
 
 ---
 
@@ -167,8 +175,8 @@ talking to an AI, not a human. It is seeded into session memory so the agent nev
 | `GET` | `/api/health` | | models in use |
 | `GET` | `/api/voices` | | available voices |
 | `POST` | `/api/session` | `{voice}` | `session_id`, AI-disclosure greeting text + MP3 (cached per voice) |
-| `POST` | `/api/turn` | multipart: `session_id`, `audio`, `voice`, `interrupted`, `heard_fraction` | `transcript`, `language`, `reply`, `tone`, `audio`, `timings`, `guardrail_blocked` |
-| `POST` | `/api/text` | `{session_id, text, voice, interrupted, heard_fraction}` | same as `/api/turn` (typed fallback; still answered by voice) |
+| `POST` | `/api/turn` | multipart: `session_id`, `audio`, `voice`, `interrupted`, `heard_fraction`, `language` (optional STT hint), `turn_id` (idempotency) | `transcript`, `language`, `reply`, `tone`, `audio`, `timings`, `guardrail_blocked` |
+| `POST` | `/api/text` | `{session_id, text, language, voice, interrupted, heard_fraction, turn_id}` | same as `/api/turn` (typed fallback; still answered by voice) |
 | `GET` | `/api/leads?token=` | | captured applications and callbacks |
 
 Per-turn timings are logged server-side (`turn … tone=… interrupted=… {stt_ms, agent_ms, tts_ms}`) and shown under
@@ -240,8 +248,11 @@ docker run -p 8000:8000 --env-file .env card-agent`. The container honours `$POR
 ## 11. Known limitations
 
 - Turn-based, not streaming: the agent's full reply is generated, then synthesised (see §5 for the path to streaming).
-- Barge-in uses energy detection with echo estimation, not a neural VAD or server-side AEC. It's robust on headphones,
-  but needs tuning on open speakers in noisy rooms.
+- Barge-in uses band-limited energy, spectral flatness and echo estimation, not a neural VAD or server-side AEC.
+  Steady noise is rejected well. Babble (a TV, other people talking) is speech-like and can still interrupt; use the
+  `low` preset or headphones there. A neural VAD such as Silero in the browser is the next step.
+- On Vercel without `REDIS_URL`, conversation memory lives in each instance's `/tmp`. A turn routed to a different
+  or recycled instance loses the conversation so far. Set `REDIS_URL` for any shared deployment.
 - v4-flash personas exist only for some languages. Tamil, Telugu, Bengali and others use `bulbul:v3` with the same
   speaker name and prosody-only tone.
 - Some generic FAQ figures (late-fee slabs, cash-withdrawal fee, point validity) are illustrative sample data.
