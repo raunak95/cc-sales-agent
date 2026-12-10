@@ -116,32 +116,32 @@ TONES = ("excited", "warm", "empathetic", "neutral", "serious")
 
 VOICES: dict[str, dict] = {
     "simran": {
-        "label": "Simran (female, energetic)", "gender": "female", "v3": "simran",
-        "en-IN": {"excited": "simran_en_ads", "warm": "simran_en_sales", "empathetic": "simran_en_customer",
+        "label": "Simran (female, warm)", "gender": "female", "v3": "simran",
+        "en-IN": {"excited": "simran_en_sales", "warm": "simran_en_conversation", "empathetic": "simran_en_customer",
                   "neutral": "simran_en_conversation", "serious": "simran_en_customer"},
-        "hi-IN": {"excited": "simran_hi_social_excited", "warm": "simran_hi_sales", "empathetic": "simran_hi_conversation",
+        "hi-IN": {"excited": "simran_hi_sales", "warm": "simran_hi_conversation", "empathetic": "simran_hi_conversation",
                   "neutral": "simran_hi_assistant", "serious": "simran_hi_assistant"},
     },
     "ishita": {
         "label": "Ishita (female, friendly)", "gender": "female", "v3": "ishita",
-        "en-IN": {"excited": "ishita_en_social", "warm": "ishita_enhi_customer_expressive", "empathetic": "ishita_en_customer",
+        "en-IN": {"excited": "ishita_enhi_customer_expressive", "warm": "ishita_enhi_customer_expressive", "empathetic": "ishita_en_customer",
                   "neutral": "ishita_en_customer", "serious": "ishita_en_customer"},
-        "hi-IN": {"excited": "ishita_hi_ads", "warm": "ishita_hi_ads_informal", "empathetic": "ishita_hi_banking",
+        "hi-IN": {"excited": "ishita_hi_ads_informal", "warm": "ishita_hi_banking", "empathetic": "ishita_hi_banking",
                   "neutral": "ishita_hi_banking", "serious": "ishita_hi_banking"},
     },
     "shubh": {
         "label": "Shubh (male, confident)", "gender": "male", "v3": "shubh",
-        "en-IN": {"excited": "shubh_en_ads", "warm": "shubh_enhi_banking", "empathetic": "shubh_en_narration_gentle",
+        "en-IN": {"excited": "shubh_enhi_banking", "warm": "shubh_enhi_banking", "empathetic": "shubh_en_narration_gentle",
                   "neutral": "shubh_enhi_banking", "serious": "shubh_en_narration"},
-        "hi-IN": {"excited": "shubh_hi_ads", "warm": "shubh_hi_ecomm", "empathetic": "shubh_hi_customer",
+        "hi-IN": {"excited": "shubh_hi_ecomm", "warm": "shubh_hi_ecomm", "empathetic": "shubh_hi_customer",
                   "neutral": "shubh_hi_customer", "serious": "shubh_hi_customer"},
     },
 }
 
 # Prosody per tone (Sarvam ranges: pace 0.5-2, pitch -0.5..0.5, loudness 0.1-2.5, temperature 0.01-1).
 PROSODY: dict[str, dict] = {
-    "excited":    {"pace": 1.10, "pitch": 0.05,  "loudness": 1.15, "temperature": 0.80},
-    "warm":       {"pace": 1.04, "pitch": 0.02,  "loudness": 1.05, "temperature": 0.70},
+    "excited":    {"pace": 1.05, "pitch": 0.02,  "loudness": 1.05, "temperature": 0.65},
+    "warm":       {"pace": 1.02, "pitch": 0.01,  "loudness": 1.00, "temperature": 0.60},
     "empathetic": {"pace": 0.95, "pitch": -0.03, "loudness": 1.00, "temperature": 0.60},
     "neutral":    {"pace": 1.04, "pitch": 0.0,   "loudness": 1.00, "temperature": 0.60},
     "serious":    {"pace": 0.97, "pitch": -0.04, "loudness": 1.00, "temperature": 0.45},

@@ -15,23 +15,24 @@ service does what, what it costs in latency, and what to change for a customer d
 ```
  Browser (static/)                          FastAPI server (app/)                       Vendors
  ───────────────────                        ─────────────────────                       ───────
- AudioWorklet mic capture ──16 kHz WAV──►  POST /api/turn
+ AudioWorklet mic capture ──16 kHz WAV──►  POST /api/turn   (response: NDJSON event stream)
    · silence endpointing                     │
    · voice barge-in + 0.8 s pre-roll         ├─► sarvam.speech_to_text ──────────────►  Sarvam STT  (saaras:v4)
    · echo-aware threshold                    │      transcript + language
-                                             ├─► agent.respond  (OpenAI Agents SDK)
-                                             │      ├─ input guardrail (parallel) ────►  OpenAI Responses API
-                                             │      ├─ sales agent loop ──────────────►  OpenAI Responses API
-                                             │      │    tools: read_hdfc_card_details ─► hdfc.bank.in (live, cached)
+                                             ├─► agent.respond_stream  (OpenAI Agents SDK, Runner.run_streamed)
+                                             │      ├─ misuse classifier (parallel) ──►  OpenAI Responses API
+                                             │      ├─ sales agent loop (streamed) ───►  OpenAI Responses API
+                                             │      │    tools: read_hdfc_card_details ─► bundled hdfc.bank.in snapshot
                                              │      │           search_faq             ─► local BM25 over FAQ JSON
                                              │      │           start_application      ─► SQLite leads
                                              │      │           schedule_callback      ─► SQLite + .ics email (SMTP)
-                                             │      └─ structured reply {tone, text}
-                                             └─► sarvam.text_to_speech ──────────────►  Sarvam TTS  (bulbul:v4-flash,
- <audio> playback + visualizer ◄─MP3 b64──       voice + tone → persona + prosody                   bulbul:v3 fallback)
+                                             │      └─ structured reply {tone, language, text}, streamed
+                                             └─► sarvam.text_to_speech, one call per sentence,  ─►  Sarvam TTS  (bulbul:v4-flash,
+ queued <audio> playback ◄─ MP3 chunks ──        started as soon as each sentence is written           bulbul:v3 fallback)
 ```
 
-One customer turn = **1 STT call + 2 or more LLM calls (guardrail + agent, plus one per tool round trip) + 1 TTS call**.
+One customer turn = **1 STT call + 2 or more LLM calls (classifier + agent, plus one per tool round trip) + 1 TTS call
+per sentence**. The reply's text streams to the browser as it is written and audio starts after the first sentence.
 Conversation memory is server-side (SQLite, keyed by a random session id); the browser holds only the session id.
 
 ---
@@ -63,9 +64,9 @@ https://docs.sarvam.ai/api/api-guides-tutorials/text-to-speech/voices) and a `v3
 
 | Capability | Used via | Model | Where in code | Notes |
 |---|---|---|---|---|
-| Agent loop: tool calling, multi-turn memory, structured output | OpenAI Agents SDK (`openai-agents` 0.26) on the Responses API | `OPENAI_MODEL`, default `gpt-5.6-luna` (the SDK's default fast model) | `app/agent.py: sales_agent` | `output_type=AgentReply` forces `{tone, text}`. `max_turns=8` bounds tool loops. Instructions are rebuilt every turn (current IST time, persona name, card catalog). |
+| Agent loop: tool calling, multi-turn memory, structured output, streaming | OpenAI Agents SDK (`openai-agents` 0.26) on the Responses API | `OPENAI_MODEL`, default `gpt-5.6-luna`, reasoning effort `none`, verbosity `low` | `app/agent.py: respond_stream` | `output_type=AgentReply` forces `{tone, language, text}` in that order, so tone and language are known before the text streams. The text is decoded from the partial JSON as it arrives. `max_turns=8` bounds tool loops. The long static prompt (rules + catalog) comes first and per-call details (name, time) last, so OpenAI prompt caching applies. |
 | Session memory | `SQLiteSession` | | `data/sessions.db` | One history per call. Swap for Redis/Postgres-backed sessions when running more than one instance. |
-| Safety guardrail | `@input_guardrail` + classifier agent | `OPENAI_GUARDRAIL_MODEL` (defaults to `OPENAI_MODEL`) | `app/agent.py: misuse_guardrail` | Runs in parallel with the main agent. On a trip, the turn is replaced with a fixed refusal. The system prompt adds a second layer. |
+| Safety guardrail | Classifier agent run in parallel with the streamed reply | `OPENAI_GUARDRAIL_MODEL` (defaults to `OPENAI_MODEL`), reasoning effort `none`, 6 s timeout | `app/agent.py: _is_misuse, looks_risky` | A full classifier call costs ~2 s against ~0.6 s to the agent's first token, so it doesn't block every reply. Messages matching a risky-words pattern (betting, laundering, fake documents… in English and Hindi) are held until it answers. Others are spoken right away and, if it trips later, the server sends `retract`: the browser stops the audio and the fixed refusal replaces the reply. The system prompt adds a second layer on every reply. |
 | Tracing | Agents SDK built-in tracing | | OpenAI dashboard → Traces | **On by default; traces include prompts and transcripts.** Set `OPENAI_AGENTS_DISABLE_TRACING=1` or `OPENAI_AGENTS_TRACE_INCLUDE_SENSITIVE_DATA=false` for customers with data-handling constraints. |
 
 ### Other dependencies
@@ -129,20 +130,29 @@ talking to an AI, not a human. It is seeded into session memory so the agent nev
 
 ## 5. Latency budget (measured locally, India → vendor APIs)
 
+What the caller feels is the time from when they stop talking to the first audio of the reply.
+
 | Stage | Typical | Notes |
 |---|---|---|
-| Endpointing (silence wait) | 1.0 s | `SILENCE_MS` |
-| Sarvam STT | 0.35–0.8 s | Occasional multi-second outliers |
-| Agent (guardrail ‖ LLM) | 3–6 s | 8–12 s when it calls a tool (live page fetch + second LLM call) |
-| Sarvam TTS (v4-flash) | 0.3–3 s | Grows with reply length; v3 was slower in our tests |
-| **Mouth-to-ear** | **~5–9 s** | |
+| Endpointing (silence wait) | 0.8 s | `SILENCE_MS` in `static/app.js` |
+| Sarvam STT | 0.3–0.7 s | Occasional multi-second outliers |
+| Agent to first sentence | 0.9–1.7 s | Streamed. +2–3 s when it calls a tool, covered by a spoken filler ("One moment, let me check that.") |
+| Sarvam TTS, first sentence | 0.3–0.8 s | Later sentences are synthesised in parallel while the first one plays |
+| **End of speech to first audio** | **~2.5–3.5 s** | Was 8–12 s before streaming (see below) |
 
-**Levers, in order of impact:**
-1. Stream the LLM output and send sentences to TTS as they complete (Agents SDK `Runner.run_streamed` + Sarvam TTS
-   WebSocket `wss://api.sarvam.ai/text-to-speech/ws?model=bulbul:v4-flash`). Cuts time to first audio to about 1.5–2.5 s.
-2. Sarvam streaming STT (WebSocket) to remove the upload and transcription step after endpointing.
-3. Keep replies short (the prompt enforces ≤45 words), and pre-warm the card cache at startup.
-4. Use a smaller, cheaper guardrail model (it already runs in parallel, so it mainly affects cost).
+**What changed and why it mattered** (measured on the same conversation):
+- The classifier used to gate every reply and took 2–4.6 s on its own. Now it runs alongside the reply (see §2).
+- Reasoning effort `none` on both agents. The default effort added 1–3 s per call.
+- Streaming: `Runner.run_streamed` → the first sentence goes to TTS as soon as it's written, and audio chunks are
+  streamed to the browser as NDJSON and played as a queue.
+- Card lookups read the bundled snapshot instead of fetching hdfc.bank.in mid-call (`KB_LIVE_FETCH=1` to restore).
+- The static prompt prefix is cache-friendly (the current time moved to the end).
+
+**Next levers:**
+1. Host near the APIs and the callers: on Vercel, set the function region to Mumbai (`bom1`). The default is
+   US East, which adds a round trip to India on every Sarvam call and to every caller.
+2. Sarvam streaming STT (WebSocket) to transcribe while the caller is still talking.
+3. Sarvam TTS WebSocket (`wss://api.sarvam.ai/text-to-speech/ws`) to start audio mid-sentence.
 
 ---
 
@@ -154,6 +164,10 @@ talking to an AI, not a human. It is seeded into session memory so the agent nev
 | `SARVAM_API_KEY` | — | Required |
 | `OPENAI_MODEL` | `gpt-5.6-luna` | Sales agent model |
 | `OPENAI_GUARDRAIL_MODEL` | = `OPENAI_MODEL` | Misuse classifier model |
+| `OPENAI_REASONING_EFFORT` | `none` | Sales agent reasoning effort (`none`, `low`, `medium`…). Higher is slower to first word |
+| `OPENAI_GUARDRAIL_REASONING_EFFORT` | `none` | Classifier reasoning effort |
+| `GUARDRAIL_TIMEOUT_SECONDS` | `6` | Classifier timeout; on timeout it fails open (the prompt's guardrails still apply) |
+| `KB_LIVE_FETCH` | `0` | `1` = fetch card pages live from hdfc.bank.in during calls (slower) instead of the bundled snapshot |
 | `SARVAM_STT_MODEL` | `saaras:v4` | |
 | `SARVAM_TTS_MODEL` | `bulbul:v4-flash` | Set `bulbul:v3` to disable persona styles |
 | `SARVAM_DEFAULT_VOICE` | `simran` | `simran`, `ishita` or `shubh` |
@@ -175,12 +189,19 @@ talking to an AI, not a human. It is seeded into session memory so the agent nev
 | `GET` | `/api/health` | | models in use |
 | `GET` | `/api/voices` | | available voices |
 | `POST` | `/api/session` | `{voice}` | `session_id`, AI-disclosure greeting text + MP3 (cached per voice) |
-| `POST` | `/api/turn` | multipart: `session_id`, `audio`, `voice`, `interrupted`, `heard_fraction`, `language` (optional STT hint), `turn_id` (idempotency) | `transcript`, `language`, `reply`, `tone`, `audio`, `timings`, `guardrail_blocked` |
-| `POST` | `/api/text` | `{session_id, text, language, voice, interrupted, heard_fraction, turn_id}` | same as `/api/turn` (typed fallback; still answered by voice) |
+| `POST` | `/api/turn` | multipart: `session_id`, `audio`, `voice`, `interrupted`, `heard_fraction`, `language` (optional STT hint), `turn_id` (idempotency) | NDJSON stream, one event per line (below) |
+| `POST` | `/api/text` | `{session_id, text, language, voice, interrupted, heard_fraction, turn_id}` | same stream (typed fallback; still answered by voice) |
 | `GET` | `/api/leads?token=` | | captured applications and callbacks |
 
-Per-turn timings are logged server-side (`turn … tone=… interrupted=… {stt_ms, agent_ms, tts_ms}`) and shown under
-each reply in the UI, which is useful for latency demos.
+Turn events: `transcript` {transcript, language} → `reply_start` {tone, language} → `text` {text} (deltas) and
+`audio` {seq, text, audio: base64 MP3} (one per sentence; a filler may come first) → `done` {reply, tone,
+reply_language, guardrail_blocked, timings}. Also `empty` (no speech), `retract` (the classifier flagged a reply
+already being spoken: drop its audio and text) and `error` {detail}. Each turn runs as a server-side job keyed by
+`turn_id`. A retried request replays the events instead of running the agent twice, and the turn still completes
+and is saved if the browser disconnects.
+
+Per-turn timings are logged server-side (`turn … {stt_ms, agent_first_ms, agent_ms, first_audio_ms, total_ms}`).
+The UI shows "Replied in X s" (end of the caller's turn to first audio), with the server breakdown on hover.
 
 ---
 
@@ -232,7 +253,7 @@ docker run -p 8000:8000 --env-file .env card-agent`. The container honours `$POR
 
 | Path | What it is |
 |---|---|
-| `app/agent.py` | Persona and system prompt, AI-disclosure greeting, tools, guardrail, structured `{tone, text}` reply |
+| `app/agent.py` | Persona and system prompt, AI-disclosure greeting, tools, parallel misuse classifier, streamed `{tone, language, text}` reply |
 | `app/sarvam.py` | Sarvam STT/TTS clients, voice profiles, tone → persona + prosody mapping, v3 fallback |
 | `app/kb.py` | Card catalog, live/snapshot card pages, FAQ search (BM25) |
 | `app/hdfc_scraper.py` | Fetches and cleans hdfc.bank.in card pages |
@@ -247,7 +268,10 @@ docker run -p 8000:8000 --env-file .env card-agent`. The container honours `$POR
 
 ## 11. Known limitations
 
-- Turn-based, not streaming: the agent's full reply is generated, then synthesised (see §5 for the path to streaming).
+- STT is still batch: the caller's audio is uploaded and transcribed after they stop talking (see §5 for streaming STT).
+- The classifier runs optimistically for messages without risky words. If it flags one of those, the caller may hear
+  the first words of the agent's reply before the refusal replaces it. The agent's own prompt also refuses illegal
+  use, so that reply is usually a refusal too.
 - Barge-in uses band-limited energy, spectral flatness and echo estimation, not a neural VAD or server-side AEC.
   Steady noise is rejected well. Babble (a TV, other people talking) is speech-like and can still interrupt; use the
   `low` preset or headphones there. A neural VAD such as Silero in the browser is the next step.

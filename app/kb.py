@@ -5,6 +5,7 @@ import difflib
 import json
 import logging
 import math
+import os
 import re
 import time
 from functools import lru_cache
@@ -65,8 +66,18 @@ def resolve_card(name: str) -> dict | None:
     return names[match[0]] if match else None
 
 
+KB_LIVE = os.getenv("KB_LIVE_FETCH", "0") == "1"
+
+
 def card_page_text(slug: str) -> tuple[str, str]:
-    """Return (text, source) for a card, preferring a fresh live fetch."""
+    """Return (text, source) for a card.
+
+    Uses the bundled snapshot (data/cards, refreshed by scripts/build_kb.py) so a lookup takes milliseconds instead
+    of a 1-3 s fetch from hdfc.bank.in in the middle of a call. Set KB_LIVE_FETCH=1 to prefer live pages.
+    """
+    snap = DATA / "cards" / f"{slug}.txt"
+    if not KB_LIVE and snap.exists():
+        return snap.read_text(encoding="utf-8"), "snapshot (hdfc.bank.in)"
     now = time.time()
     cached = _live_cache.get(slug)
     if cached and now - cached[0] < LIVE_CACHE_TTL:

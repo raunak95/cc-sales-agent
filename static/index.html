@@ -3,63 +3,111 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="theme-color" content="#0b2a5b" />
   <title>Credit Card Sales Agent for HDFC Bank</title>
-  <link rel="stylesheet" href="/static/style.css" />
+  <link rel="stylesheet" href="/static/style.css?v=4" />
 </head>
-<body>
+<body data-state="idle">
   <header class="top">
     <div class="brand">
       <span class="brand-mark" aria-hidden="true"></span>
       <div>
         <h1>Credit Card Sales Agent</h1>
-        <p class="sub">for HDFC Bank · voice assistant</p>
+        <p class="sub">for HDFC Bank</p>
       </div>
     </div>
-    <div class="controls">
-      <label class="select" title="Agent voice (Sarvam Bulbul)">
-        <span class="sr-only">Voice</span>
-        <select id="voice" aria-label="Agent voice">
-          <option value="simran" data-name="Simran">Simran (female, energetic)</option>
+    <div class="top-actions">
+      <button id="endCall" class="btn btn-ghost" type="button" hidden>End call</button>
+      <button id="settingsBtn" class="btn btn-ghost" type="button" aria-expanded="false" aria-controls="settings">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h11.2a3 3 0 0 1 5.6 0H21v2h-1.2a3 3 0 0 1-5.6 0H3V6Zm14 2a1 1 0 1 0 0-2 1 1 0 0 0 0 2ZM3 16h1.2a3 3 0 0 1 5.6 0H21v2H9.8a3 3 0 0 1-5.6 0H3v-2Zm4 2a1 1 0 1 0 0-2 1 1 0 0 0 0 2Z"/></svg>
+        <span>Settings</span>
+      </button>
+    </div>
+    <div id="settings" class="settings" hidden>
+      <label class="field">
+        <span>Agent voice</span>
+        <select id="voice">
+          <option value="simran" data-name="Simran">Simran (female, warm)</option>
         </select>
       </label>
-      <label class="select" title="How easily your voice interrupts the agent. Use Low in noisy rooms.">
-        <span class="sr-only">Voice interrupt sensitivity</span>
-        <select id="interrupt" aria-label="Voice interrupt sensitivity">
-          <option value="off">Interrupt: off</option>
-          <option value="low">Interrupt: low (noisy room)</option>
-          <option value="medium" selected>Interrupt: medium</option>
-          <option value="high">Interrupt: high (quiet room)</option>
+      <label class="field">
+        <span>Voice interrupt</span>
+        <select id="interrupt">
+          <option value="off">Off (tap the mic to interrupt)</option>
+          <option value="low">Low (noisy room)</option>
+          <option value="medium" selected>Medium</option>
+          <option value="high">High (quiet room)</option>
         </select>
       </label>
-      <label class="toggle" title="Automatically listen again after the agent finishes speaking">
+      <label class="switch">
         <input type="checkbox" id="handsfree" checked />
-        <span>Hands-free</span>
+        <span class="track" aria-hidden="true"></span>
+        <span>Hands-free: listen again after each reply</span>
       </label>
     </div>
   </header>
 
-  <main class="stage">
-    <div class="mic-wrap" id="micWrap">
-      <canvas id="viz" width="440" height="440" aria-hidden="true"></canvas>
-      <button id="mic" class="mic" aria-label="Start talking">
-        <svg class="icon-mic" viewBox="0 0 24 24" aria-hidden="true">
-          <path d="M12 14a3 3 0 0 0 3-3V5a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3Zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-3.08A7 7 0 0 0 19 11h-2Z"/>
-        </svg>
-        <svg class="icon-stop" viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
-        <span class="spinner" aria-hidden="true"></span>
-      </button>
-    </div>
-    <p id="status" class="status" aria-live="polite">Tap the mic to talk to Simran</p>
-    <p id="hint" class="hint">Choose English, Hindi or another Indian language when the call starts. You can talk over the agent to interrupt.</p>
-  </main>
+  <main class="layout">
+    <section class="card call" aria-label="Voice call">
+      <div class="call-head">
+        <div class="agent">
+          <span class="avatar" id="avatar" aria-hidden="true">S</span>
+          <div>
+            <div class="agent-name" id="agentName">Simran</div>
+            <div class="agent-role">AI voice assistant</div>
+          </div>
+        </div>
+        <div class="chips">
+          <span class="chip" id="langChip" hidden></span>
+          <span class="chip mono" id="timer" hidden>00:00</span>
+        </div>
+      </div>
 
-  <section class="convo" aria-label="Conversation">
-    <div id="log" class="log"></div>
-    <form id="textForm" class="text-form" autocomplete="off">
-      <input id="textInput" type="text" placeholder="Or type a message…" maxlength="500" />
-      <button type="submit">Send</button>
-    </form>
-  </section>
+      <div class="mic-wrap" id="micWrap">
+        <canvas id="viz" aria-hidden="true"></canvas>
+        <button id="mic" class="mic" type="button" aria-label="Start talking">
+          <svg class="icon-mic" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M12 14a3 3 0 0 0 3-3V5a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3Zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-3.08A7 7 0 0 0 19 11h-2Z"/>
+          </svg>
+          <svg class="icon-stop" viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
+          <span class="spinner" aria-hidden="true"></span>
+        </button>
+      </div>
+
+      <div class="status-row">
+        <span class="dot" aria-hidden="true"></span>
+        <p id="status" class="status" aria-live="polite">Tap the mic to talk to Simran</p>
+      </div>
+      <p id="hint" class="hint">You'll pick English, Hindi or another Indian language first. Talk over the agent any time to interrupt.</p>
+      <p id="latency" class="latency" hidden></p>
+    </section>
+
+    <section class="card convo" aria-label="Conversation">
+      <div class="convo-head">
+        <h2>Conversation</h2>
+        <span class="muted">Live transcript</span>
+      </div>
+      <div class="convo-body" id="convoBody">
+        <div id="empty" class="empty">
+          <p class="empty-title">Find the card that pays you back the most</p>
+          <p class="muted">Tap the mic and talk, or try one of these:</p>
+          <div class="suggest">
+            <button type="button" class="pill" data-text="Which card is best for online shopping and food delivery?">Best card for online shopping</button>
+            <button type="button" class="pill" data-text="Which card has the lowest annual fee?">Lowest annual fee</button>
+            <button type="button" class="pill" data-text="I travel a lot. Which card gives lounge access?">Travel and lounges</button>
+            <button type="button" class="pill" data-text="Am I eligible for a credit card if I earn 30,000 rupees a month?">Check eligibility</button>
+          </div>
+        </div>
+        <div id="log" class="log"></div>
+      </div>
+      <form id="textForm" class="text-form" autocomplete="off">
+        <input id="textInput" type="text" placeholder="Type a message…" maxlength="500" aria-label="Type a message" />
+        <button type="submit" aria-label="Send">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.4 20.4 21 12 3.4 3.6 3.4 10l12.6 2-12.6 2z"/></svg>
+        </button>
+      </form>
+    </section>
+  </main>
 
   <footer class="foot">
     Demo AI agent built on public product information from hdfc.bank.in. Not an official HDFC Bank service.
@@ -67,6 +115,6 @@
   </footer>
 
   <audio id="player" preload="auto"></audio>
-  <script src="/static/app.js"></script>
+  <script src="/static/app.js?v=4"></script>
 </body>
 </html>

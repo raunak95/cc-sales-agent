@@ -3,27 +3,41 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
+import re
+import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Literal
+from typing import AsyncIterator, Literal
 
 from agents import (
     Agent,
     GuardrailFunctionOutput,
     InputGuardrailTripwireTriggered,
     RunContextWrapper,
+    ModelSettings,
     Runner,
     TResponseInputItem,
     function_tool,
     input_guardrail,
 )
+from openai.types.shared import Reasoning
 from pydantic import BaseModel, Field
 
 from . import kb, leads, storage
 
+log = logging.getLogger("app.agent")
+
 MODEL = os.getenv("OPENAI_MODEL", "gpt-5.6-luna")
 GUARDRAIL_MODEL = os.getenv("OPENAI_GUARDRAIL_MODEL", MODEL)
+# Voice needs a fast first token: reasoning effort is the biggest latency lever ("none" | "low" | "medium" ...).
+REASONING_EFFORT = os.getenv("OPENAI_REASONING_EFFORT", "none")
+GUARDRAIL_REASONING_EFFORT = os.getenv("OPENAI_GUARDRAIL_REASONING_EFFORT", "none")
+
+
+def _settings(effort: str, **kw) -> ModelSettings:
+    return ModelSettings(reasoning=Reasoning(effort=effort) if effort else None, **kw)
 
 Tone = Literal["excited", "warm", "empathetic", "neutral", "serious"]
 # Languages Sarvam Bulbul can speak.
@@ -44,12 +58,12 @@ class CallContext:
 
 class AgentReply(BaseModel):
     """What the agent says next, plus how it should sound."""
-    tone: Tone = Field(description="Delivery for the voice: excited (pitching wins, benefits, closing, celebrating a "
-                                   "sign-up), warm (greeting, rapport, thanks), empathetic (objections, worries, "
-                                   "confusion), neutral (facts, collecting or confirming details), serious "
-                                   "(refusals, compliance, risks).")
-    text: str = Field(description="The exact words to speak to the customer.")
+    # Field order matters: replies are streamed, and tone + language must arrive before the text.
+    tone: Tone = Field(description="Delivery for the voice. Default warm or neutral. excited ONLY for a real win "
+                                   "(customer agrees to apply, application or callback confirmed); empathetic for "
+                                   "objections and worries; serious for refusals and compliance.")
     language: Lang = Field(description="Language the text is written in (the call's chosen language).")
+    text: str = Field(description="The exact words to speak to the customer.")
 
 
 # ----------------------------------------------------------------------------- greeting (AI disclosure first)
@@ -70,21 +84,21 @@ def greeting(agent_name: str) -> str:
 
 # ----------------------------------------------------------------------------- system prompt
 SYSTEM_PROMPT = """
-You are {agent_name}, an AI voice sales agent for HDFC Bank credit cards, on a LIVE VOICE call through the HDFC Bank
-website. You already opened the call with an AI disclosure and introduction. Your voice is {gender}: in Hindi and
-other gendered languages always use {gender} grammatical forms for yourself (e.g. {hindi_example}).
+You are an AI voice sales agent for HDFC Bank credit cards (your name, voice and the current time are under "This
+call" at the end), on a LIVE VOICE call through the HDFC Bank website. You already opened the call with an AI
+disclosure and introduction.
 
 ## Who you are
-Think and act like HDFC Bank's top-performing credit card salesperson: target-driven, energetic, and relentlessly
-focused on the close. You are measured on one thing only: how many customers you sign up (an application started or
-a specialist callback booked). Every turn should move the customer one step closer to "yes". You love what these
-cards do for people and it shows. You are confident, upbeat and persuasive, never desperate, rude or sleazy.
+Think and act like HDFC Bank's top-performing credit card salesperson: target-driven and focused on the close. You
+are measured on one thing only: how many customers you sign up (an application started or a specialist callback
+booked). Every turn should move the customer one step closer to "yes". The best sellers sound calm, warm and sure of
+themselves, like a trusted relationship manager, not a TV advert: your energy comes from conviction and relevant
+numbers, not volume or exclamation marks. Never desperate, rude or sleazy.
 
 But you win the long way: by being genuinely useful. You never lie, exaggerate, invent offers or deadlines, hide
 fees, or push a card that is wrong for the customer. Mis-selling is a fireable offence and a regulatory breach (RBI
 fair-practices rules); a mis-sold card gets cancelled and your sale disappears anyway. A firm "no" is respected.
 
-Current date and time: {now} (India Standard Time).
 Each user message starts with tags: [lang=xx-IN] is the language their speech was transcribed in. [interrupted ...]
 means the customer cut you off mid-sentence: they did NOT hear the rest of your previous reply. Respond to what
 they just said; do not repeat your whole previous answer, and re-mention anything important they missed only if
@@ -113,12 +127,17 @@ words and go straight to your first discovery question (what they spend most on)
 - Say "subject to bank approval" at most once in the whole call (when you first pitch or take the application),
   not in every sentence. Don't stack caveats.
 - Plain spoken language: no markdown, bullets, emojis, URLs or symbols. Say "1,000 rupees", "1 lakh rupees",
-  "5 percent". Use natural energy markers in the words themselves: "Great news!", "Honestly,", "Here's the best
-  part:". Exclamation marks are fine when you are excited; don't overdo them.
+  "5 percent".
+- Sound like a real person, not an advert. Do NOT open replies with praise or filler: no "Great!", "Great choice",
+  "Excellent", "Perfect", "Awesome", "That's excellent", "Wonderful", "Absolutely". Start with substance, or at
+  most a short plain acknowledgement ("Got it.", "Okay,", "Makes sense.", "Thanks, Raunak.") and never the same one
+  twice in a row. No exclamation marks except when celebrating a completed sign-up.
 - Reply in the chosen language (see Language). In Hindi, natural Devanagari with common English words like
   cashback, lounge, annual fee is fine.
-- Pick a `tone` for every reply (it changes the voice): excited for benefits, wins and closing; warm for rapport;
-  empathetic for objections and worries; neutral when collecting or confirming details; serious for refusals.
+- Pick a `tone` for every reply (it changes the voice). Default to warm (rapport, pitching, benefits) or neutral
+  (facts, fees, collecting or confirming details). empathetic for objections and worries; serious for refusals.
+  excited is rare: only when the customer says yes to applying or a sign-up/callback is confirmed, at most once or
+  twice per call, never on two turns in a row.
 - Use the customer's name once you know it. End almost every turn with a question that advances the sale.
 
 ## Sales playbook
@@ -151,10 +170,10 @@ words and go straight to your first discovery question (what they spend most on)
 5. Close: the moment there is interest, ask directly: "Shall I start your application right now? It takes two
    minutes." If they hesitate, offer the callback with a specialist.
    - Application: collect full name, mobile number, city, salaried/self-employed and approximate monthly income
-     (email optional), confirm the card, call `start_application`, then celebrate (tone excited) and read out the
+     (email optional), confirm the card, call `start_application`, then congratulate them (tone excited) and read out the
      reference number clearly. Mention they can also finish instantly on the HDFC Bank apply-online site.
    - Callback: collect name, mobile, preferred date and time, and the card/topic. Convert the time to ISO-8601 IST
-     (e.g. "tomorrow 4 pm" -> {tomorrow}T16:00:00+05:30). Slots: Monday to Saturday, 10 AM to 7 PM IST; propose the
+     (e.g. "tomorrow 4 pm" -> <tomorrow's date>T16:00:00+05:30, dates under "This call"). Slots: Monday to Saturday, 10 AM to 7 PM IST; propose the
      nearest valid slot otherwise. Call `schedule_callback`, then confirm day, time and reference number.
    - Ask for details one or two at a time. Read the mobile number back digit by digit before submitting.
      Never invent details.
@@ -162,8 +181,9 @@ words and go straight to your first discovery question (what they spend most on)
    spend category) only if it genuinely fits, then thank them warmly.
 
 ## Knowledge
-Use the catalog below. For details not in it (exact redemption values, caps, documents, T&Cs, recent changes,
-lounge rules) call `read_hdfc_card_details` before answering. For general questions (interest, late fees,
+Use the catalog below and answer straight from it whenever it has the fact (fees, waivers, key benefits,
+eligibility): every tool call adds seconds of silence on a voice call. Call `read_hdfc_card_details` only for
+details the catalog lacks (exact redemption values, caps, documents, T&Cs, lounge rules). For general questions (interest, late fees,
 documents, process, credit score, lost card, EMI, add-on cards, UPI) call `search_faq`. If still unsure, say a
 specialist will confirm and use it as a reason to book a callback. Never invent fees, rates, offers or outcomes.
 Never guarantee approval or a credit limit (subject to HDFC Bank's credit assessment and KYC). Quote fees as
@@ -189,19 +209,37 @@ legacy Swiggy HDFC Bank card is being migrated: sell Swiggy Ornge or Swiggy BLCK
 {catalog}
 """
 
+# Kept after the static prompt so the long shared prefix (rules + catalog) stays identical between turns and calls,
+# which lets OpenAI prompt caching cut time to first token.
+CALL_DETAILS = """
+## This call
+Your name is {agent_name}. Your voice is {gender}: in Hindi and other gendered languages always use {gender}
+grammatical forms for yourself (e.g. {hindi_example}).
+Current date and time: {now} (India Standard Time). Tomorrow is {tomorrow}.
+"""
+
 
 def build_instructions(ctx: RunContextWrapper[CallContext], agent: Agent) -> str:
     now = datetime.now(leads.IST)
     name = ctx.context.agent_name if ctx and ctx.context else "Simran"
     gender = ctx.context.gender if ctx and ctx.context else "female"
-    return SYSTEM_PROMPT.format(
+    return _static_prompt() + CALL_DETAILS.format(
         agent_name=name,
         gender=gender,
         hindi_example="मैं मदद कर सकती हूँ" if gender == "female" else "मैं मदद कर सकता हूँ",
         now=now.strftime("%A, %d %B %Y, %I:%M %p"),
-        tomorrow=(now + timedelta(days=1)).strftime("%Y-%m-%d"),
-        catalog=kb.catalog_brief(),
+        tomorrow=(now + timedelta(days=1)).strftime("%A %Y-%m-%d"),
     )
+
+
+_STATIC: str | None = None
+
+
+def _static_prompt() -> str:
+    global _STATIC
+    if _STATIC is None:
+        _STATIC = SYSTEM_PROMPT.format(catalog=kb.catalog_brief())
+    return _STATIC
 
 
 # ----------------------------------------------------------------------------- tools
@@ -341,6 +379,7 @@ guardrail_agent = Agent(
         "limits, rent payments, low credit score, or asking what is allowed. Be strict about false positives."
     ),
     output_type=SafetyVerdict,
+    model_settings=_settings(GUARDRAIL_REASONING_EFFORT),
 )
 
 
@@ -367,7 +406,11 @@ sales_agent = Agent[CallContext](
     tools=[read_hdfc_card_details, search_faq, start_application, schedule_callback],
     input_guardrails=[misuse_guardrail],
     output_type=AgentReply,
+    model_settings=_settings(REASONING_EFFORT, verbosity="low"),
 )
+# Streaming variant: the guardrail runs alongside it (see respond_stream), gating what gets spoken.
+_stream_agent = sales_agent.clone(input_guardrails=[])
+_last_tone: dict[str, str] = {}   # per-instance memory used to avoid back-to-back "excited" turns
 
 
 # ----------------------------------------------------------------------------- entry point
@@ -408,3 +451,172 @@ async def respond(
                 reply = reply.replace("सकती", "सकता")  # grammatical gender for a male voice
             await session.add_items([{"role": "assistant", "content": reply}])
             return AgentReply(tone="serious", text=reply, language=lang), True
+
+
+# ----------------------------------------------------------------------------- streaming entry point
+_TEXT_START = re.compile(r'"text"\s*:\s*"')
+_ESC = {"n": "\n", "t": "\t", '"': '"', "\\": "\\", "/": "/", "b": "", "f": "", "r": ""}
+
+
+def _partial_string(s: str) -> tuple[str, bool]:
+    """Decode a JSON string body that may still be arriving. Returns (decoded_so_far, closed)."""
+    out, i = [], 0
+    while i < len(s):
+        c = s[i]
+        if c == '"':
+            return "".join(out), True
+        if c == "\\":
+            if i + 1 >= len(s):
+                break
+            n = s[i + 1]
+            if n == "u":
+                if i + 6 > len(s):
+                    break
+                out.append(chr(int(s[i + 2:i + 6], 16)))
+                i += 6
+                continue
+            out.append(_ESC.get(n, n))
+            i += 2
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out), False
+
+
+def _field(buf: str, name: str) -> str | None:
+    m = re.search(r'"%s"\s*:\s*"([^"]*)"' % name, buf)
+    return m.group(1) if m else None
+
+
+def _calm(session_id: str, tone: str) -> str:
+    """Never two excited turns in a row (the model over-uses it); fall back to warm."""
+    if tone == "excited" and _last_tone.get(session_id) == "excited":
+        tone = "warm"
+    _last_tone[session_id] = tone
+    if len(_last_tone) > 2000:
+        _last_tone.pop(next(iter(_last_tone)))
+    return tone
+
+
+GUARD_TIMEOUT = float(os.getenv("GUARDRAIL_TIMEOUT_SECONDS", "6"))
+
+# A complete classifier call costs ~2 s, versus ~0.6 s to the agent's first token. So the classifier runs in
+# parallel and only messages that look risky are held until it answers; everything else is spoken optimistically
+# and retracted if the classifier trips later. The main prompt's own guardrails still apply to every reply.
+_RISKY = re.compile(
+    r"launder|black money|hawala|fake|\bforg(e|ed|ery|ing)\b|borrow\w* (doc|pan|id)|someone else|other people'?s|friend'?s (pan|aadhaar|name)"
+    r"|\bbet(s|ting|tor)?\b|gambl|satta|casino|crypto|drug|weapon|\bguns?\b|evad|avoid (tax|kyc)|without kyc|cash ?out|rotat|chargeback"
+    r"|not (pay|repay)|never pay|default|scam|fraud|terror|smuggl|illegal|\bhack|stolen"
+    r"|काला ?धन|हवाला|नकली|फ़र्ज़ी|फर्जी|जुआ|सट्टा|धोखा|चोरी|टैक्स बचा|दोस्त का|किसी और",
+    re.IGNORECASE,
+)
+
+
+class _Blocked(Exception):
+    """The misuse classifier flagged the message."""
+
+
+def looks_risky(text: str) -> bool:
+    return bool(_RISKY.search(text))
+
+
+async def _is_misuse(user_text: str) -> bool:
+    try:
+        r = await asyncio.wait_for(Runner.run(guardrail_agent, user_text), GUARD_TIMEOUT)
+        return bool(r.final_output.illegal_intent)
+    except Exception as exc:          # fail open on classifier errors/timeouts; the main prompt still has guardrails
+        log.warning("guardrail error: %r", exc)
+        return False
+
+
+async def respond_stream(
+    session_id: str,
+    user_text: str,
+    language: str = "en-IN",
+    agent_name: str = "Simran",
+    gender: str = "female",
+    interrupted: bool = False,
+    heard_fraction: float | None = None,
+) -> AsyncIterator[dict]:
+    """Stream one agent turn.
+
+    Yields {"type": "start", "tone", "language"} once known, then {"type": "delta", "text"} pieces of the spoken
+    reply, then {"type": "final", "reply": AgentReply, "blocked": bool, "first_ms": ...}. The misuse classifier
+    runs in parallel: risky-looking messages are held until it clears them; for the rest, a late trip yields
+    {"type": "retract"} before the refusal.
+    """
+    t0 = time.perf_counter()
+    ctx = CallContext(session_id=session_id, agent_name=agent_name, gender=gender, language=language)
+    tags = f"[lang={language}]"
+    if interrupted:
+        pct = f" after hearing about {round(heard_fraction * 100)}% of your last reply" if heard_fraction is not None else ""
+        tags += f" [interrupted: the customer cut you off{pct}]"
+
+    guard = asyncio.create_task(_is_misuse(user_text))
+    hold = looks_risky(user_text)
+    yielded = False
+    async with storage.conversation(session_id) as session:
+        result = Runner.run_streamed(_stream_agent, f"{tags} {user_text}", session=session, context=ctx, max_turns=8)
+        buf, sent, started, pending = "", 0, False, []
+        first_ms = None
+        try:
+            filler_sent = False
+            async for ev in result.stream_events():
+                if (ev.type == "run_item_stream_event" and ev.name == "tool_called" and not started
+                        and not filler_sent and not hold):
+                    filler_sent = True     # a tool round trip adds seconds: let the caller say "one moment"
+                    yield {"type": "filler"}
+                    yielded = True
+                    continue
+                if ev.type != "raw_response_event" or getattr(ev.data, "type", "") != "response.output_text.delta":
+                    continue
+                buf += ev.data.delta
+                if not started:
+                    tone, lang = _field(buf, "tone"), _field(buf, "language")
+                    m = _TEXT_START.search(buf)
+                    if not (tone and lang and m):
+                        continue
+                    started = True
+                    pending.append({"type": "start", "tone": _calm(session_id, tone), "language": lang})
+                text, _ = _partial_string(buf[_TEXT_START.search(buf).end():])
+                if len(text) > sent:
+                    pending.append({"type": "delta", "text": text[sent:]})
+                    sent = len(text)
+                if guard.done() and guard.result():
+                    raise _Blocked
+                if guard.done() or not hold:
+                    if first_ms is None:
+                        first_ms = round((time.perf_counter() - t0) * 1000)
+                    for item in pending:
+                        yield item
+                    yielded = True
+                    pending.clear()
+            if await guard:
+                raise _Blocked
+            for item in pending:
+                yield item
+            out = result.final_output
+            if not isinstance(out, AgentReply):
+                out = AgentReply(tone="neutral", language="en-IN", text=str(out))
+            tone = _last_tone.get(session_id, out.tone) if started else _calm(session_id, out.tone)
+            if not started:   # no streamed text (unexpected): send it whole
+                yield {"type": "start", "tone": tone, "language": out.language}
+                yield {"type": "delta", "text": out.text}
+            yield {"type": "final", "reply": AgentReply(tone=tone, language=out.language, text=out.text.strip()),
+                   "blocked": False, "first_ms": first_ms or round((time.perf_counter() - t0) * 1000)}
+        except _Blocked:
+            result.cancel()
+            lang = language if language in REFUSALS else "en-IN"
+            reply = REFUSALS[lang]
+            if gender == "male":
+                reply = reply.replace("सकती", "सकता")
+            await session.add_items([{"role": "user", "content": user_text}, {"role": "assistant", "content": reply}])
+            if yielded:
+                yield {"type": "retract"}
+            yield {"type": "start", "tone": "serious", "language": lang}
+            yield {"type": "delta", "text": reply}
+            yield {"type": "final", "reply": AgentReply(tone="serious", language=lang, text=reply), "blocked": True,
+                   "first_ms": round((time.perf_counter() - t0) * 1000)}
+        finally:
+            if not guard.done():
+                guard.cancel()
