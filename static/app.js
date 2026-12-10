@@ -43,6 +43,14 @@
   let turnSeq = 0, currentAbort = null;
   let ds = null;                    // downsampler state
   let callStart = 0, timerId = null;
+  let fallbackNoted = false;        // told the caller this call uses the backup voice
+
+  function noteFallback(on) {
+    if (!on || fallbackNoted) return;
+    fallbackNoted = true;
+    addNote("Sarvam's Indian voices are unavailable right now (account out of credits or service down), so a backup " +
+            "OpenAI voice is speaking. It switches back automatically once Sarvam works again.");
+  }
   const freq = new Uint8Array(128), pwave = new Uint8Array(256);
 
   // ------------------------------------------------------------------ UI helpers
@@ -501,6 +509,7 @@
             ev.guardrail_blocked ? "safety check" : "",
             { text: `${(firstMs / 1000).toFixed(1)} s`, title: "Time from the end of your turn to the reply's first audio" }]);
           showLatency(firstMs, t);
+          noteFallback(ev.tts_fallback);
           break;
         }
         case "error":
@@ -574,10 +583,12 @@
     if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || `could not start a session (HTTP ${res.status})`);
     const data = await res.json();
     sessionId = data.session_id;
+    fallbackNoted = false;
     agentName = data.agent_name || agentName;
     preferredLang = null;
     startTimer();
     addRow("agent", data.reply);
+    noteFallback(data.tts_fallback);
     if (!speakGreeting || !data.audio) { setState("idle"); return; }
     ++turnSeq;
     const pb = playback = newPlayback();

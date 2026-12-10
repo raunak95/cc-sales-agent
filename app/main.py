@@ -183,6 +183,7 @@ async def new_session(body: NewSession | None = None):
         "reply": text,
         "tone": "warm",
         "audio": base64.b64encode(audio).decode() if audio else None,
+        "tts_fallback": models.tts_fallback_active(body.tts),
         "audio_mime": "audio/mpeg",
     }
 
@@ -244,7 +245,8 @@ class Prefs(BaseModel):
 
 async def _run_turn(job: TurnJob, session_id: str, user_text: str, language: str, voice: str | None,
                     interrupted: bool, heard_fraction: float | None, t0: float, t_stt: float,
-                    prefs: Prefs, stt_span: dict | None = None, client: dict | None = None) -> None:
+                    prefs: Prefs, stt_span: dict | None = None, client: dict | None = None,
+                    requested_tts: str | None = None) -> None:
     """Agent text streams in; each finished chunk is synthesised at once (in parallel) and emitted in order."""
     voice, name, gender = _persona(voice)
     tts = prefs.tts
@@ -351,7 +353,8 @@ async def _run_turn(job: TurnJob, session_id: str, user_text: str, language: str
     log.info("turn %s lang=%s voice=%s tone=%s interrupted=%s blocked=%s chunks=%d %s", session_id[:6], language,
              voice, reply.tone, interrupted, final["blocked"], len(tts_tasks), timings)
     await job.emit({"type": "done", "reply": reply.text, "tone": reply.tone, "reply_language": reply.language,
-                    "guardrail_blocked": final["blocked"], "timings": timings})
+                    "guardrail_blocked": final["blocked"], "timings": timings,
+                    "tts_fallback": models.tts_fallback_active(requested_tts)})
     # Trace written after the client has everything it needs, so it never delays the caller.
     tr = final.get("trace") or {}
     spans = ([stt_span] if stt_span else []) + tr.get("spans", []) + tts_spans
@@ -454,7 +457,7 @@ async def voice_turn(
         t_stt = time.perf_counter()
         await job.emit({"type": "transcript", "transcript": text, "language": lang})
         await _run_turn(job, session_id, text, lang, voice, interrupted, heard_fraction, t0, t_stt, prefs, stt_span,
-                        client=client)
+                        client=client, requested_tts=tts)
 
     return _stream_job(session_id, turn_id, run)
 
@@ -483,7 +486,7 @@ async def text_turn(body: TextTurn):
     async def run(job: TurnJob):
         t = time.perf_counter()
         await _run_turn(job, body.session_id, text, body.language, body.voice, body.interrupted, hf, t, t,
-                        Prefs(llm=body.llm, tts=body.tts).resolved())
+                        Prefs(llm=body.llm, tts=body.tts).resolved(), requested_tts=body.tts)
 
     return _stream_job(body.session_id, body.turn_id, run)
 

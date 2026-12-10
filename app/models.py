@@ -110,6 +110,12 @@ def resolve_tts(model: str | None) -> str:
     return m if _usable(m) else (_fallback(m, FALLBACK_TTS) or m)
 
 
+def tts_fallback_active(model: str | None) -> bool:
+    """True if the chosen (or default) TTS model's provider is down, so the backup voice is being used."""
+    m = model if model in TTSS else (DEFAULT_TTS if DEFAULT_TTS in TTSS else next(iter(TTSS)))
+    return not _usable(m) and bool(_fallback(m, FALLBACK_TTS))
+
+
 def options() -> dict:
     def listing(reg):
         return [{"id": k, "label": v["label"]} for k, v in reg.items()]
@@ -208,9 +214,11 @@ async def _tts_once(tts: str, text: str, language: str, voice: str, tone: str) -
     if model == "gpt-4o-mini-tts":
         gender = sarvam.VOICES[voice]["gender"]
         kw["instructions"] = (
-            f"You are {voice.capitalize()}, a {gender} relationship manager at an Indian bank, on a phone call. Speak "
-            f"{LANG_NAMES.get(language, 'Indian English')} with a natural Indian accent, conversational and at a relaxed, "
-            f"brisk pace. Read rupee amounts naturally. {TONE_STYLE.get(tone, TONE_STYLE['neutral'])}")
+            f"You are {voice.capitalize()}, a {gender} relationship manager at a bank in Mumbai, on a phone call. "
+            f"Accent: a clear, educated Indian accent, as spoken by professionals in Mumbai or Delhi: Indian vowels, "
+            f"syllable-timed rhythm and Indian intonation. Never an American or British accent. Language: "
+            f"{LANG_NAMES.get(language, 'Indian English')}. Conversational, at a relaxed, brisk pace. Read rupee "
+            f"amounts the Indian way (lakh, crore). {TONE_STYLE.get(tone, TONE_STYLE['neutral'])}")
     try:
         r = await openai_client().audio.speech.create(
             model=model, voice=OPENAI_VOICES[model][voice], input=text, response_format="mp3", **kw)

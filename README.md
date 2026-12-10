@@ -134,8 +134,8 @@ add a line to `LLMS`, `STTS` or `TTSS` in `app/models.py`.
 ## 3. Conversation design
 
 **Persona and sales method** (`app/agent.py: SYSTEM_PROMPT`): a consultative relationship manager measured on
-sign-ups. After the language choice it follows a fixed method: a hook (most people leave money on the table with the
-wrong card) with the spending question first, at most ONE follow-up question, then ONE card opened with that
+sign-ups. After the language choice it follows a fixed method: the spending question first, asked directly with no sales
+preamble, at most ONE follow-up question, then ONE card opened with that
 card's hook (a one-line headline benefit stored per card in `data/catalog.json`) and priced in rupees per year
 against the fee, an opinion check-in, objection handling
 (acknowledge → clarify → respond → confirm → ask again, two angles before a softer step), a close that offers a
@@ -295,7 +295,7 @@ The overall score (0–100) is weighted to conversion, and compliance problems c
 | `SARVAM_TTS_MODEL` | `bulbul:v4-flash` | Set `bulbul:v3` to disable persona styles |
 | `SARVAM_DEFAULT_VOICE` | `simran` | `simran`, `ishita` or `shubh` |
 | `SARVAM_TTS_PACE_SCALE` | `1.0` | Global speed multiplier on top of tone pacing |
-| `FALLBACK_STT` / `FALLBACK_TTS` | `openai/gpt-transcribe` / `openai/gpt-4o-mini-tts` | Used when Sarvam fails (out of credits, auth, outage) |
+| `FALLBACK_STT` / `FALLBACK_TTS` | `openai/gpt-transcribe` / `openai/gpt-4o-mini-tts` | Used when Sarvam fails (out of credits, auth, outage). The OpenAI voices are told to use an Indian accent but sound less Indian than Sarvam's; the UI shows a note while the backup voice is in use. Set to an empty value to turn the fallback off |
 | `FALLBACK_SECONDS` | `300` | How long to skip a failed provider before trying it again |
 | `SALES_TEAM_EMAIL` | `raunak95@gmail.com` | Callback invite recipient |
 | `SMTP_HOST` / `SMTP_PORT` / `SMTP_USER` / `SMTP_PASSWORD` / `SMTP_FROM` | Gmail, 587 | Without SMTP, callbacks are saved but not emailed |

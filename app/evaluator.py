@@ -47,8 +47,9 @@ CRITERIA: list[tuple[str, str, str]] = [
      "Asked about the customer's spending pattern first, then at most ONE follow-up question, then recommended a "
      "card. Penalise a third discovery question before any pitch, or pitching before knowing their spend."),
     ("interest_capture", "Building and holding the customer's interest",
-     "Hooked the customer early, led the pitch with the card's headline hook tied to their spend, kept them engaged "
-     "with relevant value, and ended turns with questions that moved the sale forward."),
+     "Got to the point without fluff or sales clichés, led the pitch with the card's most relevant concrete benefit "
+     "(with its number) tied to their spend, kept them engaged with specific value, and ended turns with questions "
+     "that moved the sale forward."),
     ("closing", "Asking for the commitment",
      "Used trial closes and a clear close (ideally a choice of two next steps) at the right moment; did not stop "
      "short or close too early."),
