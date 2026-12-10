@@ -4,13 +4,15 @@ clients. The UI lists these options; each request names the ones to use, so mode
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
+import time
 
 from agents import ModelSettings
 from openai import AsyncOpenAI
 from openai.types.shared import Reasoning
 
-from . import sarvam
+from . import sarvam, speech_text
 
 # ----------------------------------------------------------------------------- LLM (sales agent)
 DEFAULT_LLM = os.getenv("OPENAI_MODEL", "gpt-5.6-luna")
@@ -71,12 +73,41 @@ TTSS: dict[str, dict] = {
 DEFAULT_TTS = os.getenv("DEFAULT_TTS", f"sarvam/{sarvam.TTS_MODEL}")
 
 
+log = logging.getLogger("app")
+
+# Provider fallback. If Sarvam fails (out of credits, auth, outage), the call switches to OpenAI speech instead of
+# going silent, and Sarvam is skipped for FALLBACK_SECONDS so every turn doesn't pay for a failing round trip first.
+FALLBACK_STT = os.getenv("FALLBACK_STT", "openai/gpt-transcribe")
+FALLBACK_TTS = os.getenv("FALLBACK_TTS", "openai/gpt-4o-mini-tts")
+FALLBACK_SECONDS = float(os.getenv("FALLBACK_SECONDS", "300"))
+_down_until: dict[str, float] = {}
+
+
+def _usable(model: str) -> bool:
+    provider = model.split("/", 1)[0]
+    if provider == "openai" and not os.getenv("OPENAI_API_KEY"):
+        return False
+    return _down_until.get(provider, 0) <= time.monotonic()
+
+
+def _mark_down(model: str, exc: Exception) -> None:
+    provider = model.split("/", 1)[0]
+    _down_until[provider] = time.monotonic() + FALLBACK_SECONDS
+    log.warning("%s failed (%s); using the fallback for %.0f s", provider, str(exc)[:160], FALLBACK_SECONDS)
+
+
+def _fallback(model: str, fallback: str) -> str | None:
+    return fallback if fallback != model and _usable(fallback) else None
+
+
 def resolve_stt(model: str | None) -> str:
-    return model if model in STTS else (DEFAULT_STT if DEFAULT_STT in STTS else next(iter(STTS)))
+    m = model if model in STTS else (DEFAULT_STT if DEFAULT_STT in STTS else next(iter(STTS)))
+    return m if _usable(m) else (_fallback(m, FALLBACK_STT) or m)
 
 
 def resolve_tts(model: str | None) -> str:
-    return model if model in TTSS else (DEFAULT_TTS if DEFAULT_TTS in TTSS else next(iter(TTSS)))
+    m = model if model in TTSS else (DEFAULT_TTS if DEFAULT_TTS in TTSS else next(iter(TTSS)))
+    return m if _usable(m) else (_fallback(m, FALLBACK_TTS) or m)
 
 
 def options() -> dict:
@@ -109,7 +140,19 @@ STT_PROMPT = ("HDFC Bank credit card call in India; amounts in rupees. Millennia
 
 async def speech_to_text(stt: str, audio: bytes, filename: str, content_type: str,
                          language: str | None = None) -> tuple[str, str]:
-    """Returns (transcript, language_code) using the chosen STT model."""
+    """Returns (transcript, language_code) using the chosen STT model, or the fallback if its provider fails."""
+    try:
+        return await _stt_once(stt, audio, filename, content_type, language)
+    except sarvam.SarvamError as exc:
+        fb = _fallback(stt, FALLBACK_STT)
+        if not fb:
+            raise
+        _mark_down(stt, exc)
+        return await _stt_once(fb, audio, filename, content_type, language)
+
+
+async def _stt_once(stt: str, audio: bytes, filename: str, content_type: str,
+                    language: str | None = None) -> tuple[str, str]:
     provider, model = stt.split("/", 1)
     if provider == "sarvam":
         return await sarvam.speech_to_text(audio, filename, content_type, language)
@@ -144,7 +187,19 @@ LANG_NAMES = {"en-IN": "Indian English", "hi-IN": "Hindi", "bn-IN": "Bengali", "
 
 
 async def text_to_speech(tts: str, text: str, language: str, voice: str, tone: str = "neutral") -> bytes:
-    """MP3 bytes for `text` in the chosen TTS model, persona voice and tone."""
+    """MP3 bytes for `text` in the chosen TTS model, persona voice and tone, or the fallback if its provider fails."""
+    text = speech_text.speakable(text, language)      # "10X" -> "ten X"; phone numbers stay digit by digit
+    try:
+        return await _tts_once(tts, text, language, voice, tone)
+    except sarvam.SarvamError as exc:
+        fb = _fallback(tts, FALLBACK_TTS)
+        if not fb:
+            raise
+        _mark_down(tts, exc)
+        return await _tts_once(fb, text, language, voice, tone)
+
+
+async def _tts_once(tts: str, text: str, language: str, voice: str, tone: str) -> bytes:
     provider, model = tts.split("/", 1)
     if provider == "sarvam":
         return await sarvam.text_to_speech(text, language, voice, tone, model=model)

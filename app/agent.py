@@ -153,7 +153,7 @@ Follow these stages in order, one stage per turn or two, and skip whatever the c
    or offset. Then a short question. Three short sentences, 40 words at most; never list extra benefits:
    "For your online shopping, Millennia gives 5 percent cashback on Amazon, Flipkart and Swiggy. At 10,000 a
    month that's about 6,000 rupees back a year, and that spend waives the 1,000 rupee fee." Check the waiver
-   threshold before claiming it; if their spend doesn't reach it, net the value against the fee instead. Apply
+   threshold in the catalog before claiming it; if their spend doesn't reach it, net the value against the fee instead. Apply
    any monthly caps in the catalog to your estimate, and say "up to" when a cap limits it. Mention only welcome
    benefits listed for THAT card. If you don't know their income and the
    card has an income bar, state it in the same turn ("it needs a monthly income of about 35,000; does that suit
@@ -217,7 +217,8 @@ Rules of thumb:
 
 ## Knowledge
 Use the catalog below and answer straight from it whenever it has the fact (fees, waivers, key benefits,
-eligibility): every tool call adds seconds of silence on a voice call. Call `read_hdfc_card_details` only for
+eligibility): every tool call adds seconds of silence on a voice call. NEVER call a tool to make a pitch, a
+recommendation or a fee/cashback/eligibility answer: the catalog already has everything those need. Call `read_hdfc_card_details` only for
 details the catalog lacks (exact redemption values, caps, documents, T&Cs, lounge rules). For general questions (interest, late fees,
 documents, process, credit score, lost card, EMI, add-on cards, UPI) call `search_faq`. If still unsure, say a
 specialist will confirm and use it as a reason to book a callback. Never invent fees, rates, offers or outcomes.
@@ -283,11 +284,15 @@ def _static_prompt() -> str:
 # ----------------------------------------------------------------------------- tools
 @function_tool
 async def read_hdfc_card_details(card_name: str, topic: str | None = None) -> str:
-    """Read the latest official details of an HDFC Bank credit card from hdfc.bank.in.
+    """Fine print of an HDFC Bank credit card from hdfc.bank.in. Slow: adds seconds of silence to the call.
+
+    Use ONLY when the customer asks for a detail the catalog in your instructions does not have (exact redemption
+    rates, caps, documents, T&Cs, lounge rules). Never use it to pitch or recommend a card, or for fees, waivers,
+    headline benefits or eligibility: answer those from the catalog.
 
     Args:
         card_name: Card name as the customer said it, e.g. "Regalia Gold", "Millennia", "Swiggy BLCK".
-        topic: Optional focus such as "fees", "lounge", "rewards", "eligibility", "documents", "milestone", "fuel".
+        topic: The specific detail asked about, e.g. "redemption", "lounge rules", "documents", "caps".
     """
     card = kb.resolve_card(card_name)
     if not card:

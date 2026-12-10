@@ -2,7 +2,7 @@
 
 A browser-based, real-time voice agent that sells HDFC Bank credit cards. A customer opens the page, taps the mic and
 talks. The agent introduces itself, asks about spending, pitches the best-fit card, handles objections, answers
-FAQs, and closes by starting an application or booking a specialist callback. Customers can talk over the agent to
+FAQs, and closes by starting an application or booking a specialist callback. Customers can tap the mic to
 interrupt it, in English, Hindi or other major Indian languages.
 
 Every call is traced (each STT, LLM, tool, safety-check and TTS step, with timings and token usage) and, once it
@@ -17,32 +17,57 @@ service does what, what it costs in latency, and what to change for a customer d
 
 ## 1. Architecture at a glance
 
-```
- Browser (static/)                          FastAPI server (app/)                       Vendors
- ───────────────────                        ─────────────────────                       ───────
- AudioWorklet mic capture ──16 kHz WAV──►  POST /api/turn   (response: NDJSON event stream)
-   · silence endpointing                     │
-   · voice barge-in + 0.8 s pre-roll         ├─► models.speech_to_text ──────────────►  Sarvam STT (saaras:v4) or OpenAI (gpt-transcribe…)
-   · echo-aware threshold                    │      transcript + language
-                                             ├─► agent.respond_stream  (OpenAI Agents SDK, Runner.run_streamed)
-                                             │      ├─ misuse classifier (parallel) ──►  OpenAI Responses API
-                                             │      ├─ sales agent loop (streamed) ───►  OpenAI Responses API (model picked in the UI)
-                                             │      │    tools: read_hdfc_card_details ─► bundled hdfc.bank.in snapshot
-                                             │      │           search_faq             ─► local BM25 over FAQ JSON
-                                             │      │           start_application      ─► SQLite leads
-                                             │      │           schedule_callback      ─► SQLite + .ics email (SMTP)
-                                             │      └─ structured reply {tone, language, text}, streamed
-                                             ├─► models.text_to_speech, one call per sentence,  ─►  Sarvam TTS (bulbul) or
- queued <audio> playback ◄─ MP3 chunks ──    │     started as soon as each sentence is written          OpenAI (gpt-4o-mini-tts, tts-1)
-                                             └─► traces.add_turn  (after the turn's audio is sent) ──►  Redis or SQLite
+**In short.** The browser does the listening. It records the mic, decides when the customer has finished talking,
+and transcribes during that final pause. The server runs the conversation. The OpenAI Agents SDK streams a
+structured reply (`tone`, `language`, `text`) and calls tools for card details, the FAQ and lead capture. The reply
+is cut into short clauses, each voiced as soon as it is written, and streamed back as MP3 chunks that play in
+order. A safety classifier runs alongside every reply. Everything is traced, and a separate grader LLM scores the
+call after it ends, so neither adds delay to a turn. Speech runs on Sarvam (Indian languages and voices), with
+OpenAI as a switchable alternative and automatic fallback. All reasoning runs on OpenAI.
 
- "End call" ───────────────────────────────► POST /api/session/end ─► evaluator.evaluate ──────────►  OpenAI (grader LLM)
- /observe (admin token) ◄──── traces + evaluations ─── GET /api/obs/calls…
+```
+ BROWSER (static/app.js)                        SERVER (FastAPI, app/)                          VENDORS
+ ───────────────────────                        ──────────────────────                          ───────
+ mic ─► AudioWorklet ─► 16 kHz PCM
+   │  end-of-turn: 1.4 s silence
+   │  (+1 s if the words trail off: "and…")
+   │
+   ├─ 0.35 s into the pause ──── audio ───────►  POST /api/stt ──► models.speech_to_text ───────►  Sarvam saaras:v4
+   │  (discarded if they speak again)                                                               (or OpenAI gpt-transcribe)
+   │
+   └─ pause over ───── transcript ───────────►  POST /api/turn  (NDJSON stream back)
+                                                  │
+                                                  ├─► agent.respond_stream (OpenAI Agents SDK)
+                                                  │     ├─ misuse classifier, in parallel ─────────►  OpenAI gpt-5.6-luna
+                                                  │     └─ sales agent, streamed ──────────────────►  OpenAI gpt-5.6-luna
+                                                  │           structured {tone, language, text}       (switchable in the UI)
+                                                  │           tools: card details, FAQ (BM25),
+                                                  │                  start_application, schedule_callback
+                                                  │
+                                                  ├─► text cut into clauses ─► speech_text.speakable
+                                                  │     ("10X" → "ten X") ─► models.text_to_speech ──►  Sarvam bulbul:v4-flash
+                                                  │     one call per clause, in parallel                (or OpenAI gpt-4o-mini-tts)
+ <audio> queue ◄─── MP3 chunks, in order ──────────┤
+ tap mic = stop playback and listen               └─► traces.add_turn (after the audio is sent) ───►  Redis or SQLite
+
+ End call ─────────────────────────────────────►  POST /api/session/end ─► evaluator.evaluate ──────►  OpenAI (grader LLM)
+ /observe (admin token) ◄──── traces + evaluations ── GET /api/obs/calls…
 ```
 
-One customer turn = **1 STT call + 2 or more LLM calls (classifier + agent, plus one per tool round trip) + 1 TTS call
-per sentence**. The reply's text streams to the browser as it is written and audio starts after the first sentence.
-Conversation memory is server-side (SQLite, keyed by a random session id); the browser holds only the session id.
+**Which model does what**
+
+| Job | Model (default) | Alternatives (Settings → Models) | Why this one |
+|---|---|---|---|
+| Speech-to-text | Sarvam `saaras:v4` | OpenAI `gpt-transcribe`, `gpt-4o-transcribe`, `gpt-4o-mini-transcribe`, `whisper-1` | Built for Indian languages and accents, auto-detects the language, and is the fastest measured (0.25–0.5 s) |
+| Sales agent (conversation, tool calls, structured reply) | OpenAI `gpt-5.6-luna`, reasoning `none` | `gpt-5.6-terra` / `sol`, `gpt-5.5`, `gpt-5.4-mini` / `nano`, `gpt-5-mini`, `gpt-4.1`, `gpt-4.1-mini` | Fast first token (~0.3–0.5 s) with reliable tool calls and structured output |
+| Safety classifier (illegal-use check, runs in parallel) | OpenAI `gpt-5.6-luna` (`OPENAI_GUARDRAIL_MODEL`) | any OpenAI model | Runs alongside the reply, so its ~2 s doesn't delay the caller |
+| Text-to-speech | Sarvam `bulbul:v4-flash` (personas), `bulbul:v3` for other languages | Sarvam `bulbul:v3`; OpenAI `gpt-4o-mini-tts`, `tts-1` | Natural Indian voices in 11 languages, with tone personas; ~0.3 s for a short clause |
+| Call evaluation (after the call) | OpenAI `gpt-5.6-luna` at reasoning `medium` (`OPENAI_EVAL_MODEL`) | any OpenAI model, picked per evaluation on `/observe` | Thorough grading; it never runs during a call |
+| Fallback if Sarvam fails (out of credits, outage) | OpenAI `gpt-transcribe` and `gpt-4o-mini-tts` | `FALLBACK_STT` / `FALLBACK_TTS` | Keeps calls working; Sarvam is retried after 5 minutes |
+
+Conversation memory is server-side (Redis, or SQLite locally), keyed by a random session id; the browser holds only
+the id. One customer turn is 1 STT call, 2 or more LLM calls (the classifier and the agent, plus one per tool round
+trip) and 1 TTS call per clause.
 
 ---
 
@@ -140,25 +165,32 @@ carries on; it never claims to be human. Check your local rules on automated sal
 
 ---
 
-## 4. Voice UX and barge-in
+## 4. Voice UX and interruptions
 
 - **Capture:** an AudioWorklet streams raw mic frames (~21 ms). The browser downsamples to 16 kHz and encodes WAV
-  client-side, so there are no codec/MIME surprises across Chrome, Safari and Firefox.
-- **Endpointing:** a turn ends after 1.0 s of silence (adaptive noise floor), or after 25 s.
-- **Barge-in:** while the agent is speaking, the mic stays open. Detection runs on a band-passed copy of the mic
-  signal (250 Hz to 3.8 kHz, which drops fan rumble, hum and hiss). At the start of each reply the client measures
-  how much of the agent's own audio leaks into the mic (`echoGain`). A frame counts as speech only if it is louder
-  than `max(minLevel, floorMul×noise floor, echoMul×echoGain×playback level)` **and** speech-like: spectral flatness
-  under 0.5, since steady noise has a flat spectrum. It must be sustained for `minMs`. The noise floor keeps adapting
-  during the agent's pauses. On trigger it stops playback and records with 0.8 s of pre-roll. If what follows is only
-  a blip (cough, door), playback resumes where it stopped and nothing is sent. Tapping the mic always interrupts.
-- **Interrupt sensitivity** (header select, saved per browser): `off`, `low` (noisy room: 650 ms, 6× floor),
-  `medium` (default: 450 ms, 4.5× floor), `high` (quiet room: 300 ms, 3.5× floor). The presets are `PRESETS` in `static/app.js`.
-- **Network resilience:** each turn has a `turn_id`. The client times out after 45 s and retries twice on network
-  errors or 502/503/504. The server deduplicates by `turn_id`, so a retry never runs the agent twice.
+  client-side, so there are no codec/MIME surprises across Chrome, Safari and Firefox. Trailing silence is trimmed
+  before upload (only 0.3 s is kept).
+- **End of turn:** the turn ends after a pause, set in Settings → "Pause before reply": short 0.9 s, normal 1.4 s
+  (default) or long 2.2 s. If the words so far trail off ("…and", "um", "because", "और", "लेकिन"), it waits 1 s
+  longer, so a pause to think doesn't cut the customer off. Tapping the mic sends at once. A turn is capped at 25 s.
+- **Early transcription:** 0.35 s into a pause, the audio so far is sent to `POST /api/stt`. If the customer stays
+  quiet, `/api/turn` is sent with that transcript, so STT is already done when the pause ends. If they speak again,
+  the request is cancelled and a new one starts at their next pause.
+- **Interrupting:** tap the mic while the agent is speaking. Playback stops at once, the mic opens, and the server
+  is told how much of the reply was heard (`heard_fraction`), so the agent knows what the customer missed. Voice
+  barge-in was removed: on laptop speakers the agent's own voice and room noise triggered it falsely.
+- **Numbers in speech:** before TTS, `app/speech_text.py` rewrites English replies so numbers are said as words
+  ("10X" → "ten X", "10-digit" → "ten digit", "₹1,50,000" → "one lakh fifty thousand rupees", "5%" → "five
+  percent"). Mobile numbers are read digit by digit in groups ("nine eight seven six five, four three two one
+  zero"), and reference codes are spelled out. Sarvam otherwise reads "10X" as "one zero X". In other languages,
+  "10X" becomes "10 गुना" and the engine reads the numbers. The transcript on screen is unchanged; each TTS span on
+  `/observe` shows what was spoken.
+- **Network resilience:** each turn has a `turn_id`. The client times out after 30 s of silence from the server and
+  retries twice on network errors or 502/503/504. The server deduplicates by `turn_id`, so a retry never runs the
+  agent twice.
 - **Hands-free:** after the agent finishes, the mic reopens automatically.
-- **Tuning knobs:** the constants at the top of `static/app.js` (`SILENCE_MS`, `PRESETS`, `FLATNESS_MAX`, `BARGE_GRACE_MS`, `PREROLL_MS`).
-  Headphones give the most reliable barge-in. On loud laptop speakers or in noisy rooms, use the `low` preset.
+- **Tuning knobs:** the constants at the top of `static/app.js` (`PAUSES`, `TRAIL_MS`, `TRAILING`, `SPEC_MS`,
+  `TAIL_KEEP_MS`).
 
 ---
 
@@ -168,25 +200,33 @@ What the caller feels is the time from when they stop talking to the first audio
 
 | Stage | Typical | Notes |
 |---|---|---|
-| Endpointing (silence wait) | 0.8 s | `SILENCE_MS` in `static/app.js` |
-| Sarvam STT | 0.3–0.7 s | Occasional multi-second outliers |
-| Agent to first sentence | 0.9–1.7 s | Streamed. +2–3 s when it calls a tool, covered by a spoken filler ("One moment, let me check that.") |
-| Sarvam TTS, first sentence | 0.3–0.8 s | Later sentences are synthesised in parallel while the first one plays |
-| **End of speech to first audio** | **~2.5–3.5 s** | Was 8–12 s before streaming (see below) |
+| Pause before the turn ends | 1.4 s (0.9–2.2 s by setting) | Deliberate, so a pause to think isn't cut off |
+| STT | ~0–0.1 s after the pause | Runs during the pause. Sarvam takes 0.25–0.5 s and OpenAI `gpt-transcribe` 1–1.5 s, both hidden |
+| Agent to first clause | 0.8–1.3 s | Streamed. A tool call adds 2–3 s, covered by a spoken filler ("One moment, let me check that.") |
+| TTS, first clause | Sarvam ~0.3 s; OpenAI ~1–1.2 s | The first clip is cut at the first comma: Sarvam takes ~0.3 s for 4 words against ~1.2 s for 25 |
+| **End of the pause to first audio** | **~1.5–2 s on Sarvam; ~2.5 s on OpenAI TTS** | |
 
-**What changed and why it mattered** (measured on the same conversation):
-- The classifier used to gate every reply and took 2–4.6 s on its own. Now it runs alongside the reply (see §2).
-- Reasoning effort `none` on both agents. The default effort added 1–3 s per call.
-- Streaming: `Runner.run_streamed` → the first sentence goes to TTS as soon as it's written, and audio chunks are
-  streamed to the browser as NDJSON and played as a queue.
-- Card lookups read the bundled snapshot instead of fetching hdfc.bank.in mid-call (`KB_LIVE_FETCH=1` to restore).
-- The static prompt prefix is cache-friendly (the current time moved to the end).
+**What was done for latency, and why:**
+- **Early STT:** transcription moved inside the end-of-turn pause (§4). It was added after the pause before, which
+  cost 0.3–0.5 s on Sarvam and 1–2 s on OpenAI STT.
+- **Short first clip:** TTS time grows with text length. Audio now starts after the first clause instead of the
+  first sentence, and later sentences are voiced in parallel while it plays.
+- **Trimmed uploads:** trailing silence is cut before upload, which means less to send and transcribe.
+- **No needless lookups:** the agent answers pitches, fees, waivers and eligibility from the catalog in its prompt.
+  A lookup tool call costs ~2.5 s.
+- **Classifier in parallel:** it used to gate every reply, at 2–4.6 s. Now it runs alongside (§2).
+- **Reasoning effort `none`:** the default effort added 1–3 s per call.
+- **Streaming end to end:** text, then a TTS call per clause, then NDJSON to the browser, then a playback queue.
+- **Cache-friendly prompt:** the long static prefix comes first, so OpenAI prompt caching applies.
+- **Measured and left alone:** TCP+TLS setup to OpenAI and Sarvam is ~25–40 ms, and Sarvam TTS options (sample
+  rate, preprocessing) make no measurable difference.
 
 **Next levers:**
-1. Host near the APIs and the callers: on Vercel, set the function region to Mumbai (`bom1`). The default is
-   US East, which adds a round trip to India on every Sarvam call and to every caller.
-2. Sarvam streaming STT (WebSocket) to transcribe while the caller is still talking.
-3. Sarvam TTS WebSocket (`wss://api.sarvam.ai/text-to-speech/ws`) to start audio mid-sentence.
+1. Host near the APIs and the callers: on Vercel, set the function region to Mumbai (`bom1`).
+2. Sarvam streaming TTS (`POST /text-to-speech/stream`, first byte ~0.38 s against ~0.6–0.8 s for a whole clip).
+   Using it needs progressive MP3 playback in the browser (MediaSource), which older iPhones don't support.
+3. Sarvam streaming STT (WebSocket), to transcribe while the caller is still talking. Vercel functions can't hold
+   WebSockets, so this needs a different host.
 
 ---
 
@@ -255,6 +295,8 @@ The overall score (0–100) is weighted to conversion, and compliance problems c
 | `SARVAM_TTS_MODEL` | `bulbul:v4-flash` | Set `bulbul:v3` to disable persona styles |
 | `SARVAM_DEFAULT_VOICE` | `simran` | `simran`, `ishita` or `shubh` |
 | `SARVAM_TTS_PACE_SCALE` | `1.0` | Global speed multiplier on top of tone pacing |
+| `FALLBACK_STT` / `FALLBACK_TTS` | `openai/gpt-transcribe` / `openai/gpt-4o-mini-tts` | Used when Sarvam fails (out of credits, auth, outage) |
+| `FALLBACK_SECONDS` | `300` | How long to skip a failed provider before trying it again |
 | `SALES_TEAM_EMAIL` | `raunak95@gmail.com` | Callback invite recipient |
 | `SMTP_HOST` / `SMTP_PORT` / `SMTP_USER` / `SMTP_PASSWORD` / `SMTP_FROM` | Gmail, 587 | Without SMTP, callbacks are saved but not emailed |
 | `ADMIN_TOKEN` | — | Any secret string; protects `/observe` and `GET /api/leads?token=…`. Use a long random value in production |
@@ -273,7 +315,8 @@ The overall score (0–100) is weighted to conversion, and compliance problems c
 | `GET` | `/api/voices` | | available voices |
 | `GET` | `/api/models` | | STT, LLM and TTS options with defaults |
 | `POST` | `/api/session` | `{voice, stt, llm, tts}` | `session_id`, greeting text + MP3 (cached per voice) |
-| `POST` | `/api/turn` | multipart: `session_id`, `audio`, `voice`, `interrupted`, `heard_fraction`, `language` (optional STT hint), `turn_id` (idempotency), `stt`, `llm`, `tts` (optional model ids) | NDJSON stream, one event per line (below) |
+| `POST` | `/api/stt` | multipart: `session_id`, `audio`, `language`, `stt` | `{transcript, language, stt_ms, model}`. Early transcription during the pause |
+| `POST` | `/api/turn` | multipart: `session_id`, then either `audio` or `transcript` + `transcript_language` (from `/api/stt`), plus `voice`, `interrupted`, `heard_fraction`, `language` (optional STT hint), `turn_id` (idempotency), `stt`, `llm`, `tts` (optional model ids), `pause_ms`, `stt_ms`, `stt_wait_ms` (browser timings, for traces) | NDJSON stream, one event per line (below) |
 | `POST` | `/api/text` | `{session_id, text, language, voice, interrupted, heard_fraction, turn_id, llm, tts}` | same stream (typed fallback; still answered by voice) |
 | `POST` | `/api/session/end` | `{session_id}` | marks the call ended and grades it (the UI doesn't wait) |
 | `GET` | `/api/obs/calls` | header `X-Admin-Token` | call summaries, model options, evaluation criteria |
@@ -289,7 +332,7 @@ already being spoken: drop its audio and text) and `error` {detail}. Each turn r
 `turn_id`. A retried request replays the events instead of running the agent twice, and the turn still completes
 and is saved if the browser disconnects.
 
-Per-turn timings are logged server-side (`turn … {stt_ms, agent_first_ms, agent_ms, first_audio_ms, total_ms}`).
+Per-turn timings are logged server-side (`turn … {stt_ms, agent_first_ms, agent_ms, first_audio_ms, total_ms, pause_ms, stt_early_ms, stt_wait_ms}`) and shown per turn on `/observe`.
 The UI shows "Replied in X s" (end of the caller's turn to first audio), with the server breakdown on hover.
 
 ---
@@ -344,7 +387,8 @@ docker run -p 8000:8000 --env-file .env card-agent`. The container honours `$POR
 | Path | What it is |
 |---|---|
 | `app/agent.py` | Persona and system prompt, greeting, tools, parallel misuse classifier, streamed `{tone, language, text}` reply |
-| `app/models.py` | Model registry (STT, LLM, TTS), per-model settings, OpenAI speech clients |
+| `app/models.py` | Model registry (STT, LLM, TTS), per-model settings, OpenAI speech clients, Sarvam → OpenAI fallback |
+| `app/speech_text.py` | Rewrites reply text for the voice: numbers as words, phone numbers digit by digit, codes spelled out |
 | `app/traces.py` | Call and turn traces for `/observe` (Redis or SQLite) |
 | `app/evaluator.py` | Post-call sales evaluation: criteria, structured output, grader prompt |
 | `app/sarvam.py` | Sarvam STT/TTS clients, voice profiles, tone → persona + prosody mapping, v3 fallback |
@@ -353,7 +397,7 @@ docker run -p 8000:8000 --env-file .env card-agent`. The container honours `$POR
 | `app/storage.py` | Picks Redis (`REDIS_URL`) or SQLite for conversation memory and leads |
 | `app/leads.py` | Lead storage (Redis or SQLite), application and callback emails (`.ics` invite) over SMTP |
 | `app/main.py` | FastAPI routes, per-turn orchestration and timing |
-| `static/index.html`, `app.js`, `style.css` | Voice UI: AudioWorklet capture, WAV encoding, endpointing, barge-in, visualizer, voice and model pickers |
+| `static/index.html`, `app.js`, `style.css` | Voice UI: AudioWorklet capture, WAV encoding, end-of-turn detection, early STT, tap-to-interrupt, visualizer, voice, pause and model pickers |
 | `static/observe.*` | Observability page: calls, evaluations, turn timelines |
 | `data/catalog.json` | Curated summary of 20 consumer cards (fees, waivers, benefits, eligibility) |
 | `data/cards/*.txt` | Snapshots of each card page |
@@ -362,13 +406,12 @@ docker run -p 8000:8000 --env-file .env card-agent`. The container honours `$POR
 
 ## 12. Known limitations
 
-- STT is still batch: the caller's audio is uploaded and transcribed after they stop talking (see §5 for streaming STT).
+- STT is batch, but it runs during the end-of-turn pause, so it rarely adds delay. Streaming STT would need a WebSocket host (§5).
 - The classifier runs optimistically for messages without risky words. If it flags one of those, the caller may hear
   the first words of the agent's reply before the refusal replaces it. The agent's own prompt also refuses illegal
   use, so that reply is usually a refusal too.
-- Barge-in uses band-limited energy, spectral flatness and echo estimation, not a neural VAD or server-side AEC.
-  Steady noise is rejected well. Babble (a TV, other people talking) is speech-like and can still interrupt; use the
-  `low` preset or headphones there. A neural VAD such as Silero in the browser is the next step.
+- End-of-turn detection is energy-based, with a word-based extension when the words trail off. A neural VAD or
+  turn-detection model (e.g. Silero in the browser) would cut pauses more precisely. Interrupting is tap-only by design.
 - On Vercel without `REDIS_URL`, conversation memory lives in each instance's `/tmp`. A turn routed to a different
   or recycled instance loses the conversation so far. Set `REDIS_URL` for any shared deployment.
 - v4-flash personas exist only for some languages. Tamil, Telugu, Bengali and others use `bulbul:v3` with the same

@@ -35,12 +35,11 @@
         </select>
       </label>
       <label class="field">
-        <span>Voice interrupt</span>
-        <select id="interrupt">
-          <option value="off">Off (tap the mic to interrupt)</option>
-          <option value="low">Low (noisy room)</option>
-          <option value="medium" selected>Medium</option>
-          <option value="high">High (quiet room)</option>
+        <span>Pause before reply</span>
+        <select id="pause">
+          <option value="short">Short (0.9 s)</option>
+          <option value="normal" selected>Normal (1.4 s)</option>
+          <option value="long">Long (2.2 s), for thinking pauses</option>
         </select>
       </label>
       <fieldset class="models">
@@ -98,7 +97,7 @@
         <span class="dot" aria-hidden="true"></span>
         <p id="status" class="status" aria-live="polite">Tap the mic to talk to Simran</p>
       </div>
-      <p id="hint" class="hint">You'll pick English, Hindi or another Indian language first. Talk over the agent any time to interrupt.</p>
+      <p id="hint" class="hint">You'll pick English, Hindi or another Indian language first. Tap the mic any time to interrupt.</p>
       <p id="latency" class="latency" hidden></p>
     </section>
 
@@ -135,6 +134,6 @@
   </footer>
 
   <audio id="player" preload="auto"></audio>
-  <script src="/static/app.js?v=8"></script>
+  <script src="/static/app.js?v=9"></script>
 </body>
 </html>

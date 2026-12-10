@@ -339,6 +339,8 @@
         h("div", { class: "chips-row" },
           h("span", { class: "chip", title: "From the end of the customer's speech (upload) to the first audio" }, `first audio ${fmtMs(tm.first_audio_ms)}`),
           h("span", { class: "chip" }, `total ${fmtMs(tm.total_ms)}`),
+          tm.pause_ms != null ? h("span", { class: "chip", title: "Silence the browser waited for before sending the turn (end-of-turn detection)" }, `pause ${fmtMs(tm.pause_ms)}`) : null,
+          tm.stt_early_ms != null ? h("span", { class: "chip", title: "Transcribed during the pause; only the part after the pause delays the reply" }, `early STT ${fmtMs(tm.stt_early_ms)} (${fmtMs(tm.stt_wait_ms || 0)} after pause)`) : null,
           h("span", { class: "chip" }, `${llmCalls.length} LLM call${llmCalls.length === 1 ? "" : "s"} · ${fmtNum(tokens.i)} in (${fmtNum(tokens.c)} cached) · ${fmtNum(tokens.o)} out`),
           t.trace_id ? h("a", { class: "chip", href: `https://platform.openai.com/traces/trace?trace_id=${encodeURIComponent(t.trace_id)}`, target: "_blank", rel: "noopener" }, "OpenAI trace ↗") : null)),
       h("div", { class: "turn-convo" },

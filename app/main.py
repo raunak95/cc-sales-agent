@@ -21,7 +21,7 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse  # n
 from fastapi.staticfiles import StaticFiles  # noqa: E402
 from pydantic import BaseModel  # noqa: E402
 
-from . import agent, evaluator, leads, models, sarvam, storage, traces  # noqa: E402
+from . import agent, evaluator, leads, models, sarvam, speech_text, storage, traces  # noqa: E402
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("app")
@@ -187,28 +187,34 @@ async def new_session(body: NewSession | None = None):
     }
 
 
-_SENTENCE_END = re.compile(r"[.!?।॥](?=\s)|[.!?।॥]$")
-_FIRST_CUT = re.compile(r"[.!?।॥:;](?=\s)|[.!?।॥]$")
+# Only cut where whitespace follows: a "." at the end of the streamed text so far may be a decimal ("2." of "2.5").
+# Whatever is left when the reply ends is flushed as the last chunk.
+_SENTENCE_END = re.compile(r"[.!?।॥](?=\s)")
+_CLAUSE_END = re.compile(r"[.!?।॥,;:—](?=\s)")
 
 
 def _next_chunk(buf: str, first: bool) -> int:
     """Index to cut a speakable chunk from the streamed text, or 0 to wait for more.
 
-    The first chunk is cut as early as a sentence (or long clause) ends, to start audio sooner; later chunks are
-    whole sentences, merged up to ~220 chars so the voice keeps its flow.
+    TTS time grows with text length (Sarvam: ~0.3 s for 4 words, ~0.6 s for 10, ~1.2 s for 25), so the first chunk
+    is cut at the first clause boundary (a comma is enough) to get audio out fast. While it plays, the rest is
+    synthesised one sentence at a time, each ready before the previous one ends.
     """
-    min_len = 18 if first else 60
-    cut = 0
-    for m in (_FIRST_CUT if first else _SENTENCE_END).finditer(buf):
-        end = m.end()
-        if end >= min_len:
-            cut = end
-            if first or end >= 220:
-                break
-    if not cut and first and len(buf) > 90:          # long first sentence: cut at a clause boundary
-        k = max(buf.rfind(", ", 0, 160), buf.rfind(" - ", 0, 160), buf.rfind("— ", 0, 160))
-        cut = k + 1 if k > 40 else 0
-    return cut
+    if first:
+        for m in _CLAUSE_END.finditer(buf):
+            if m.end() >= 12:
+                return m.end()
+        if len(buf) > 70:                               # no boundary yet: cut at a word break
+            k = buf.rfind(" ", 30, 70)
+            return k + 1 if k > 0 else 0
+        return 0
+    for m in _SENTENCE_END.finditer(buf):
+        if m.end() >= 40:
+            return m.end()
+    if len(buf) > 160:                                  # very long sentence: cut at a clause boundary
+        k = max(buf.rfind(", ", 0, 160), buf.rfind("; ", 0, 160))
+        return k + 1 if k > 60 else 0
+    return 0
 
 
 # Spoken while a tool call runs, so the caller isn't left in silence. Cached per voice and language.
@@ -238,7 +244,7 @@ class Prefs(BaseModel):
 
 async def _run_turn(job: TurnJob, session_id: str, user_text: str, language: str, voice: str | None,
                     interrupted: bool, heard_fraction: float | None, t0: float, t_stt: float,
-                    prefs: Prefs, stt_span: dict | None = None) -> None:
+                    prefs: Prefs, stt_span: dict | None = None, client: dict | None = None) -> None:
     """Agent text streams in; each finished chunk is synthesised at once (in parallel) and emitted in order."""
     voice, name, gender = _persona(voice)
     tts = prefs.tts
@@ -255,7 +261,9 @@ async def _run_turn(job: TurnJob, session_id: str, user_text: str, language: str
             err = str(exc)[:300]
             raise
         finally:
+            spoken = speech_text.speakable(text, lang_)
             tts_spans.append({"kind": "tts", "name": tts + (" (filler)" if filler else ""), "input": text,
+                              "output": f"spoken as: {spoken}" if spoken != text else None,
                               "language": lang_, "tone": tone_, "start_ms": round((s - t0) * 1000),
                               "dur_ms": round((time.perf_counter() - s) * 1000), "error": err})
     tone, lang = "warm", language
@@ -338,6 +346,7 @@ async def _run_turn(job: TurnJob, session_id: str, user_text: str, language: str
         "agent_ms": round((t_agent - t_stt) * 1000),
         "first_audio_ms": round(((t_first_audio or t_end) - t0) * 1000),
         "total_ms": round((t_end - t0) * 1000),
+        **{k: v for k, v in (client or {}).items() if v is not None},   # browser-side: pause waited, early STT
     }
     log.info("turn %s lang=%s voice=%s tone=%s interrupted=%s blocked=%s chunks=%d %s", session_id[:6], language,
              voice, reply.tone, interrupted, final["blocked"], len(tts_tasks), timings)
@@ -357,10 +366,47 @@ async def _run_turn(job: TurnJob, session_id: str, user_text: str, language: str
     })
 
 
+async def _read_audio(audio: UploadFile) -> tuple[bytes, str, str]:
+    data = await audio.read()
+    if not data:
+        raise HTTPException(400, "empty audio")
+    if len(data) > MAX_AUDIO_BYTES:
+        raise HTTPException(413, "audio too long; keep each turn under 30 seconds")
+    return data, audio.filename or "speech.wav", audio.content_type or "audio/wav"
+
+
+@app.post("/api/stt")
+async def transcribe(
+    session_id: str = Form(...),
+    audio: UploadFile = File(...),
+    language: str | None = Form(None),
+    stt: str | None = Form(None),
+):
+    """Transcribe only. The browser calls this early, during the customer's pause, so STT time is off the critical
+    path: if they stay quiet, /api/turn gets the transcript; if they keep talking, the result is discarded."""
+    _check_session(session_id)
+    data, filename, ctype = await _read_audio(audio)
+    model = models.resolve_stt(stt)
+    t = time.perf_counter()
+    try:
+        transcript, lang = await models.speech_to_text(model, data, filename, ctype, language)
+    except sarvam.SarvamError as exc:
+        log.error("early STT error: %s", exc)
+        raise HTTPException(502, "speech recognition failed") from exc
+    return {"transcript": transcript, "language": lang, "stt_ms": round((time.perf_counter() - t) * 1000),
+            "model": model}
+
+
 @app.post("/api/turn")
 async def voice_turn(
     session_id: str = Form(...),
-    audio: UploadFile = File(...),
+    audio: UploadFile | None = File(None),
+    transcript: str | None = Form(None),
+    transcript_language: str | None = Form(None),
+    stt_ms: int | None = Form(None),
+    stt_wait_ms: int | None = Form(None),
+    audio_kb: int | None = Form(None),
+    pause_ms: int | None = Form(None),
     voice: str | None = Form(None),
     interrupted: bool = Form(False),
     heard_fraction: float | None = Form(None),
@@ -370,34 +416,45 @@ async def voice_turn(
     llm: str | None = Form(None),
     tts: str | None = Form(None),
 ):
-    """One voice turn, streamed as NDJSON: transcript, reply text as it is written, audio chunk by chunk, done."""
+    """One voice turn, streamed as NDJSON: transcript, reply text as it is written, audio chunk by chunk, done.
+
+    Send either `audio` (transcribed here) or `transcript` (already transcribed by /api/stt during the pause)."""
     _check_session(session_id)
-    data = await audio.read()
-    if not data:
-        raise HTTPException(400, "empty audio")
-    if len(data) > MAX_AUDIO_BYTES:
-        raise HTTPException(413, "audio too long; keep each turn under 30 seconds")
+    early = (transcript or "").strip()[:1000]
+    if not early and audio is None:
+        raise HTTPException(400, "send audio or a transcript")
+    data, filename, ctype = await _read_audio(audio) if not early else (b"", "", "")
     if heard_fraction is not None:
         heard_fraction = min(1.0, max(0.0, heard_fraction))
-    filename, ctype = audio.filename or "speech.wav", audio.content_type or "audio/wav"
     prefs = Prefs(stt=stt, llm=llm, tts=tts).resolved()
+    client = {"pause_ms": pause_ms}
 
     async def run(job: TurnJob):
         t0 = time.perf_counter()
-        try:
-            transcript, lang = await models.speech_to_text(prefs.stt, data, filename, ctype, language)
-        except sarvam.SarvamError as exc:
-            log.error("STT error: %s", exc)
-            raise HTTPException(502, "speech recognition failed") from exc
+        if early:
+            text, lang = early, transcript_language or language or "en-IN"
+            client.update(stt_early_ms=stt_ms, stt_wait_ms=stt_wait_ms)
+            stt_span = {"kind": "stt", "name": prefs.stt + " (early, during pause)", "start_ms": 0, "dur_ms": 0,
+                        "input": f"{audio_kb or '?'} KB audio, language hint {language or 'auto'}; transcribed in "
+                                 f"{stt_ms} ms while the customer paused, {stt_wait_ms or 0} ms of it after the pause",
+                        "output": f"{text} [{lang}]"}
+        else:
+            try:
+                text, lang = await models.speech_to_text(prefs.stt, data, filename, ctype, language)
+            except sarvam.SarvamError as exc:
+                log.error("STT error: %s", exc)
+                raise HTTPException(502, "speech recognition failed") from exc
+            stt_span = {"kind": "stt", "name": prefs.stt, "start_ms": 0,
+                        "dur_ms": round((time.perf_counter() - t0) * 1000),
+                        "input": f"{len(data) // 1024} KB {ctype}, language hint {language or 'auto'}"}
+            if not text:
+                await job.emit({"type": "empty"})
+                return
+            stt_span["output"] = f"{text} [{lang}]"
         t_stt = time.perf_counter()
-        if not transcript:
-            await job.emit({"type": "empty"})
-            return
-        await job.emit({"type": "transcript", "transcript": transcript, "language": lang})
-        stt_span = {"kind": "stt", "name": prefs.stt, "start_ms": 0, "dur_ms": round((t_stt - t0) * 1000),
-                    "input": f"{len(data) // 1024} KB {ctype}, language hint {language or 'auto'}",
-                    "output": f"{transcript} [{lang}]"}
-        await _run_turn(job, session_id, transcript, lang, voice, interrupted, heard_fraction, t0, t_stt, prefs, stt_span)
+        await job.emit({"type": "transcript", "transcript": text, "language": lang})
+        await _run_turn(job, session_id, text, lang, voice, interrupted, heard_fraction, t0, t_stt, prefs, stt_span,
+                        client=client)
 
     return _stream_job(session_id, turn_id, run)
 

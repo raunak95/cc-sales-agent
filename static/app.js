@@ -1,10 +1,10 @@
-// Voice UI: raw mic capture (AudioWorklet) -> 16 kHz WAV, silence endpointing, noise-robust voice barge-in,
+// Voice UI: raw mic capture (AudioWorklet) -> 16 kHz WAV, silence endpointing with early transcription, tap-to-interrupt,
 // streamed replies (text as it is written, audio sentence by sentence) and a radial visualizer.
 (() => {
   const $ = (id) => document.getElementById(id);
   const micBtn = $("mic"), wrap = $("micWrap"), statusEl = $("status"), hintEl = $("hint");
   const logEl = $("log"), convoBody = $("convoBody"), emptyEl = $("empty"), player = $("player");
-  const handsfree = $("handsfree"), interruptSel = $("interrupt"), voiceSel = $("voice");
+  const handsfree = $("handsfree"), pauseSel = $("pause"), voiceSel = $("voice");
   const modelSels = { stt: $("sttModel"), llm: $("llmModel"), tts: $("ttsModel") };
   const modelPrefs = () => Object.fromEntries(Object.entries(modelSels).map(([k, el]) => [k, el.value || null]));
   const latencyEl = $("latency"), langChip = $("langChip"), timerEl = $("timer"), endCallBtn = $("endCall");
@@ -13,25 +13,17 @@
 
   // ---- tuning ----
   const TARGET_SR = 16000;          // Sarvam STT works best at 16 kHz
-  const SILENCE_MS = 800;           // end of turn after this much silence
+  // End of turn: the customer has been silent this long. Longer if the words so far trail off ("and…", "um…").
+  const PAUSES = { short: 900, normal: 1400, long: 2200 };
+  const pauseMs = () => PAUSES[pauseSel.value] || PAUSES.normal;
+  const TRAIL_MS = 1000;            // extra wait when the early transcript ends mid-thought
+  const SPEC_MS = 350;              // after this much silence, transcribe the audio so far in the background
+  const TAIL_KEEP_MS = 300;         // silence kept after the last voiced frame when sending audio
+  const TRAILING = /(\b(and|or|but|so|because|um+|uh+|hmm+|like|the|a|an|my|to|of|for|with|in|on|maybe|mostly|around|about|is|i|i'm|also|then|actually|basically|plus|which|that)|(^|\s)(और|या|लेकिन|तो|क्योंकि|मतलब|जैसे|भी|के|की|का|में|से|पर))[\s.,…-]*$/i;
   const NO_SPEECH_MS = 9000;        // give up listening if nobody speaks
   const MAX_TURN_MS = 25000;        // Sarvam REST STT accepts < 30 s
-  const PREROLL_MS = 800;           // audio kept from before barge-in detection
-  const BARGE_GRACE_MS = 450;       // ignore the first part of playback (used to measure echo)
-  const FLATNESS_MAX = 0.5;         // speech has a peaky spectrum; steady noise (fan, traffic, hiss) is flat
   const IDLE_TIMEOUT_MS = 30000;    // abort a turn if the server sends nothing for this long
   const RETRY_DELAYS = [800, 2000]; // retries after a network failure / gateway error
-
-  // Interrupt sensitivity. Speech must be in the voice band, louder than noise AND the agent's own echo,
-  // speech-like (low spectral flatness), and sustained for minMs. A blip shorter than falseMs after the
-  // interrupt is treated as a false alarm and the agent resumes.
-  const PRESETS = {
-    low:    { minMs: 650, floorMul: 6.0, minLevel: 0.050, echoMul: 3.5, falseMs: 900 },
-    medium: { minMs: 450, floorMul: 4.5, minLevel: 0.035, echoMul: 3.0, falseMs: 700 },
-    high:   { minMs: 300, floorMul: 3.5, minLevel: 0.025, echoMul: 2.4, falseMs: 500 },
-  };
-  const preset = () => PRESETS[interruptSel.value] || PRESETS.medium;
-  const interruptOn = () => interruptSel.value !== "off";
 
   const LANG_NAMES = {
     "en-IN": "English", "hi-IN": "हिंदी", "bn-IN": "বাংলা", "gu-IN": "ગુજરાતી", "kn-IN": "ಕನ್ನಡ", "ml-IN": "മലയാളം",
@@ -42,14 +34,11 @@
   let state = "idle";               // idle | starting | listening | thinking | speaking
   let sessionId = null, agentName = "Simran";
   let preferredLang = null;         // call language once chosen (sent to STT for non-English)
-  let ctx, stream, micAnalyser, vadAnalyser, playerAnalyser, workletNode, vbuf, fbuf, binLo, binHi;
+  let ctx, stream, micAnalyser, vadAnalyser, playerAnalyser, workletNode, vbuf;
   let recording = false, recChunks = [], recSamples = 0;
-  let preroll = [], prerollSamples = 0;
   let vad = null;                   // listening endpointing state
   let floor = 0.008;                // background noise RMS (adaptive)
-  let echoGain = 0.35;              // mic RMS / playback RMS when only the agent is talking (adaptive)
-  let barge = null;                 // speaking-state barge-in detector
-  let pendingInterrupt = null;      // {heard, at, byVoice, voicedMs} attached to the next request
+  let pendingInterrupt = null;      // {heard} attached to the next request after a tap-to-interrupt
   let playback = null;              // audio queue of the reply being spoken
   let turnSeq = 0, currentAbort = null;
   let ds = null;                    // downsampler state
@@ -62,7 +51,7 @@
     starting: "Connecting…",
     listening: "Listening…",
     thinking: "Thinking…",
-    speaking: interruptOn() ? `${agentName} is speaking. Just talk to interrupt` : `${agentName} is speaking. Tap to interrupt`,
+    speaking: `${agentName} is speaking. Tap the mic to interrupt`,
   }[s]);
 
   function setState(s, text) {
@@ -205,9 +194,6 @@
     vadAnalyser.smoothingTimeConstant = 0;
     src.connect(hp).connect(lp).connect(vadAnalyser);
     vbuf = new Float32Array(vadAnalyser.fftSize);
-    fbuf = new Float32Array(vadAnalyser.frequencyBinCount);
-    const hz = ctx.sampleRate / vadAnalyser.fftSize;
-    binLo = Math.ceil(300 / hz); binHi = Math.floor(3400 / hz);
 
     const url = URL.createObjectURL(new Blob([WORKLET], { type: "application/javascript" }));
     await ctx.audioWorklet.addModule(url);
@@ -242,27 +228,9 @@
     return frameRms(vbuf);
   }
 
-  // Spectral flatness over 300–3400 Hz: ~0.05–0.35 for voiced speech, ~0.5–1 for steady noise.
-  function flatness() {
-    vadAnalyser.getFloatFrequencyData(fbuf);
-    let logSum = 0, sum = 0, n = 0;
-    for (let i = binLo; i <= binHi; i++) {
-      const pw = Math.pow(10, Math.max(-140, fbuf[i]) / 10) + 1e-14;
-      logSum += Math.log(pw); sum += pw; n++;
-    }
-    return Math.exp(logSum / n) / (sum / n);
-  }
-
   function trackFloor(level) {
     // follow noise quickly downward, slowly upward (so speech doesn't inflate it)
     floor = level < floor ? 0.9 * floor + 0.1 * level : 0.995 * floor + 0.005 * Math.min(level, 0.08);
-  }
-
-  function playerRms() {
-    playerAnalyser.getByteTimeDomainData(pwave);
-    let s = 0;
-    for (let i = 0; i < pwave.length; i++) { const v = (pwave[i] - 128) / 128; s += v * v; }
-    return Math.sqrt(s / pwave.length);
   }
 
   // ------------------------------------------------------------------ per-frame processing (~21 ms)
@@ -272,52 +240,56 @@
     const level = voiceLevel();
     const pcm = downsample(frame);
 
-    if (recording) {
-      recChunks.push(pcm); recSamples += pcm.length;
-    } else {
-      preroll.push(pcm); prerollSamples += pcm.length;
-      const max = (PREROLL_MS / 1000) * TARGET_SR;
-      while (prerollSamples - preroll[0].length > max) prerollSamples -= preroll.shift().length;
-    }
-
+    if (recording) { recChunks.push(pcm); recSamples += pcm.length; }
     if (state === "listening" && vad) return listenTick(now, level, frameMs);
-    if (state === "speaking" && barge) return bargeTick(now, level, frameMs);
     if (state === "idle" || state === "thinking") trackFloor(level);
   }
 
   function listenTick(now, level, frameMs) {
     if (!vad.speech && now - vad.t0 < 300) { vad.cal = Math.min(0.04, Math.max(vad.cal, level)); return; }  // calibrate
     const threshold = Math.max(0.015, (vad.cal || floor) * 2.5);
-    if (level > threshold) { vad.speech = true; vad.lastVoice = now; vad.voicedMs += frameMs; }
-    else trackFloor(level);
-    if (vad.speech && now - vad.lastVoice > SILENCE_MS) finishListening(true);
-    else if (!vad.speech && now - vad.t0 > NO_SPEECH_MS) finishListening(false);
-    else if (now - vad.t0 > MAX_TURN_MS) finishListening(true);
+    if (level > threshold) {
+      vad.speech = true; vad.lastVoice = now; vad.voicedMs += frameMs; vad.voiceEnd = recSamples;
+      if (vad.spec) { vad.spec.ctl.abort(); vad.spec = null; }   // they kept talking: the early transcript is stale
+    } else {
+      trackFloor(level);
+    }
+    const silent = now - vad.lastVoice;
+    if (vad.speech) {
+      if (!vad.spec && silent > SPEC_MS && vad.voicedMs > 150) startSpec();
+      const r = vad.spec && vad.spec.result;
+      const wait = pauseMs() + (r && r.transcript && TRAILING.test(r.transcript.trim()) ? TRAIL_MS : 0);
+      if (silent > wait || now - vad.t0 > MAX_TURN_MS) finishListening(true);
+    } else if (now - vad.t0 > NO_SPEECH_MS) {
+      finishListening(false);
+    }
   }
 
-  function bargeTick(now, level, frameMs) {
-    if (!interruptOn()) return;
-    const p = playerRms();
-    const sinceStart = now - barge.t0;
-    if (sinceStart < BARGE_GRACE_MS) {
-      // assume the customer is quiet at the start of playback: learn how much agent audio leaks into the mic
-      if (p > 0.02) barge.gains.push(level / p);
-      return;
-    }
-    if (barge.gains.length && !barge.learned) {
-      const sorted = barge.gains.sort((a, b) => a - b);
-      const median = sorted[Math.floor(sorted.length / 2)];
-      echoGain = Math.min(1.5, Math.max(0.05, 0.6 * echoGain + 0.4 * median));
-      barge.learned = true;
-    }
-    const cfg = preset();
-    const threshold = Math.max(cfg.minLevel, floor * cfg.floorMul, p * echoGain * cfg.echoMul);
-    if (level > threshold && flatness() < FLATNESS_MAX) barge.voicedMs += frameMs;
-    else {
-      barge.voicedMs = Math.max(0, barge.voicedMs - frameMs);   // decay fast: needs *sustained* speech
-      if (p < 0.01) trackFloor(level);                           // agent pause: learn the room noise
-    }
-    if (barge.voicedMs >= cfg.minMs) interruptAgent(true);
+  // Audio up to the last voiced frame plus a little tail: trailing silence only slows the upload and the STT.
+  const voicedSamples = () => Math.min(recSamples, (vad ? vad.voiceEnd : recSamples) + (TAIL_KEEP_MS / 1000) * TARGET_SR);
+
+  function sttForm(wav) {
+    const form = new FormData();
+    form.append("session_id", sessionId);
+    form.append("audio", wav, "speech.wav");
+    const stt = modelPrefs().stt;
+    if (stt) form.append("stt", stt);
+    if (preferredLang && preferredLang !== "en-IN") form.append("language", preferredLang);
+    return form;
+  }
+
+  // Early transcription: while the customer is (probably) done but the pause hasn't run out, transcribe what they
+  // said so far. If they keep talking it is thrown away; otherwise the turn is sent with the transcript, so STT
+  // time is hidden inside the pause instead of being added after it.
+  function startSpec() {
+    const n = voicedSamples();
+    const ctl = new AbortController();
+    const spec = { ctl, samples: n, result: null, t0: performance.now() };
+    spec.promise = fetch("/api/stt", { method: "POST", body: sttForm(encodeWav(recChunks, n)), signal: ctl.signal })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((j) => { spec.result = j; return j; })
+      .catch(() => null);
+    vad.spec = spec;
   }
 
   // ------------------------------------------------------------------ reply playback (queue of MP3 chunks)
@@ -346,7 +318,6 @@
     player.src = `data:audio/mpeg;base64,${it.b64}`;
     if (state !== "speaking") {
       setState("speaking");
-      barge = { t0: performance.now(), voicedMs: 0, gains: [], learned: false };
     }
     if (pb.firstAt == null) pb.firstAt = performance.now();
     player.play().catch(next);
@@ -360,7 +331,6 @@
   function finishSpeaking(pb) {
     if (pb !== playback) return;
     playback = null;
-    barge = null;
     if (state === "speaking" || state === "thinking") {
       if (handsfree.checked && workletNode && sessionId) startListening(); else setState("idle");
     }
@@ -378,68 +348,40 @@
   }
 
   // ------------------------------------------------------------------ turn control
-  function startRecording(withPreroll) {
-    recChunks = withPreroll ? preroll.slice() : [];
-    recSamples = withPreroll ? prerollSamples : 0;
-    preroll = []; prerollSamples = 0;
-    recording = true;
-  }
-
-  function startListening({ alreadySpeaking = false } = {}) {
+  function startListening() {
     if (!workletNode) return;
     const now = performance.now();
-    startRecording(alreadySpeaking);
-    vad = { t0: now, cal: alreadySpeaking ? floor : 0, speech: alreadySpeaking, lastVoice: now, voicedMs: 0 };
-    setState("listening", alreadySpeaking ? "Go ahead, I'm listening…" : undefined);
+    recChunks = []; recSamples = 0;
+    recording = true;
+    vad = { t0: now, cal: 0, speech: false, lastVoice: now, voicedMs: 0, voiceEnd: 0, spec: null };
+    setState("listening");
     hintEl.textContent = "I'll send when you pause. Tap to send now.";
   }
 
-  function interruptAgent(byVoice) {
-    pendingInterrupt = { heard: heardFraction(), at: player.currentTime, byVoice, voicedMs: barge ? barge.voicedMs : 0 };
-    player.pause();
-    if (playback) playback.held = true;
-    barge = null;
-    startListening({ alreadySpeaking: byVoice });
-  }
-
-  function resumeAgent() {
-    const at = pendingInterrupt ? pendingInterrupt.at : 0;
-    pendingInterrupt = null;
-    const pb = playback;
-    if (!pb) { setState("idle"); return; }
-    pb.held = false;
-    setState("speaking");
-    barge = { t0: performance.now(), voicedMs: 0, gains: [], learned: true };
-    hintEl.textContent = "That sounded like background noise, so I carried on.";
-    if (pb.active) {
-      try { player.currentTime = Math.max(0, at - 0.3); } catch { /* keep position */ }
-      player.play().catch(() => { pb.i++; pbPlayNext(pb); });
-    } else {
-      pbPlayNext(pb);
-    }
+  // Tap-to-interrupt: stop the agent mid-reply and listen. The server is told how much of the reply was heard.
+  function interruptAgent() {
+    pendingInterrupt = { heard: heardFraction() };
+    dropPlayback();
+    startListening();
   }
 
   function dropPlayback() {
     player.pause();
     playback = null;
-    barge = null;
   }
 
   function finishListening(send) {
     if (!recording) return;
     recording = false;
     const hadSpeech = vad && vad.speech;
-    const voicedMs = vad ? vad.voicedMs : 0;
-    vad = null;
-    // Voice interrupt that turns out to be a short blip (cough, door, TV burst): resume the agent instead.
-    if (pendingInterrupt && pendingInterrupt.byVoice && pendingInterrupt.voicedMs + voicedMs < preset().falseMs + preset().minMs) {
-      recChunks = []; recSamples = 0;
-      return resumeAgent();
-    }
-    const samples = recSamples;
+    const pauseUsed = vad ? Math.round(performance.now() - vad.lastVoice) : 0;
+    const spec = vad && vad.spec;
+    const samples = voicedSamples();
     const chunks = recChunks;
+    vad = null;
     recChunks = []; recSamples = 0;
     if (!send || !hadSpeech || samples < TARGET_SR * 0.3) {
+      spec?.ctl.abort();
       pendingInterrupt = null;
       dropPlayback();
       setState("idle");
@@ -447,20 +389,33 @@
       return;
     }
     const wav = encodeWav(chunks, samples);
-    const form = new FormData();
-    form.append("session_id", sessionId);
-    form.append("voice", voiceSel.value);
-    form.append("audio", wav, "speech.wav");
-    form.append("turn_id", newTurnId());
-    for (const [k, v] of Object.entries(modelPrefs())) if (v) form.append(k, v);
-    if (preferredLang && preferredLang !== "en-IN") form.append("language", preferredLang);
+    const base = { session_id: sessionId, voice: voiceSel.value, turn_id: newTurnId(), pause_ms: String(pauseUsed),
+                   ...Object.fromEntries(Object.entries(modelPrefs()).filter(([, v]) => v)) };
+    if (preferredLang && preferredLang !== "en-IN") base.language = preferredLang;
     if (pendingInterrupt) {
-      form.append("interrupted", "true");
-      if (pendingInterrupt.heard != null) form.append("heard_fraction", pendingInterrupt.heard.toFixed(2));
+      base.interrupted = "true";
+      if (pendingInterrupt.heard != null) base.heard_fraction = pendingInterrupt.heard.toFixed(2);
     }
     const wasInterrupt = !!pendingInterrupt;
     pendingInterrupt = null;
-    runTurn((signal) => fetch("/api/turn", { method: "POST", body: form, signal }), { wasInterrupt });
+    // Reuse the early transcript if there is one (it was cancelled if they spoke again after it started).
+    const tSend = performance.now();
+    const early = spec ? spec.promise : Promise.resolve(null);
+    runTurn(async (signal) => {
+      const r = await early;
+      const form = new FormData();
+      for (const [k, v] of Object.entries(base)) form.append(k, v);
+      if (r && r.transcript) {
+        form.append("transcript", r.transcript);
+        form.append("transcript_language", r.language || "");
+        form.append("stt_ms", String(Math.round(r.stt_ms || 0)));
+        form.append("stt_wait_ms", String(Math.round(Math.max(0, performance.now() - tSend))));
+        form.append("audio_kb", String(Math.round((spec.samples * 2) / 1024)));
+      } else {
+        form.append("audio", wav, "speech.wav");
+      }
+      return fetch("/api/turn", { method: "POST", body: form, signal });
+    }, { wasInterrupt });
   }
 
   function encodeWav(chunks, n) {
@@ -471,7 +426,8 @@
     v.setUint32(24, TARGET_SR, true); v.setUint32(28, TARGET_SR * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
     w(36, "data"); v.setUint32(40, n * 2, true);
     let o = 44;
-    for (const c of chunks) for (let i = 0; i < c.length; i++, o += 2) {
+    const end = 44 + n * 2;
+    for (const c of chunks) for (let i = 0; i < c.length && o < end; i++, o += 2) {
       const s = Math.max(-1, Math.min(1, c[i]));
       v.setInt16(o, s < 0 ? s * 0x8000 : s * 0x7fff, true);
     }
@@ -647,6 +603,7 @@
     currentAbort?.abort();
     dropPlayback();
     if (recording) { recording = false; recChunks = []; recSamples = 0; }
+    vad?.spec?.ctl.abort();
     vad = null; pendingInterrupt = null; sessionId = null; preferredLang = null;
     clearInterval(timerId);
     timerEl.hidden = true; endCallBtn.hidden = true; langChip.hidden = true; latencyEl.hidden = true;
@@ -664,7 +621,7 @@
       let interrupted = false, heard = null;
       if (state === "speaking") { interrupted = true; heard = heardFraction(); }
       dropPlayback();
-      if (recording) { recording = false; vad = null; recChunks = []; recSamples = 0; }
+      if (recording) { recording = false; vad?.spec?.ctl.abort(); vad = null; recChunks = []; recSamples = 0; }
       if (!sessionId) await startSession({ speakGreeting: false });
       addRow("user", text, { tags: [interrupted ? "interrupted" : ""] });
       const turnId = newTurnId();
@@ -686,7 +643,7 @@
       if (state === "thinking" || state === "starting") return;
       if (state === "listening") return finishListening(true);
       await ensureMic();
-      if (state === "speaking") return interruptAgent(false);
+      if (state === "speaking") return interruptAgent();
       if (!sessionId) return await startSession();
       startListening();
     } catch (err) {
@@ -724,11 +681,8 @@
     if (e.key === "Escape" && !settingsEl.hidden) { settingsEl.hidden = true; settingsBtn.setAttribute("aria-expanded", "false"); settingsBtn.focus(); }
   });
 
-  interruptSel.value = localStorage.getItem("interrupt") || "medium";
-  interruptSel.addEventListener("change", () => {
-    localStorage.setItem("interrupt", interruptSel.value);
-    if (state === "speaking") setState("speaking");
-  });
+  pauseSel.value = localStorage.getItem("pause") || "normal";
+  pauseSel.addEventListener("change", () => localStorage.setItem("pause", pauseSel.value));
   handsfree.checked = localStorage.getItem("handsfree") !== "0";
   handsfree.addEventListener("change", () => localStorage.setItem("handsfree", handsfree.checked ? "1" : "0"));
 
