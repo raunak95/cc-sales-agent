@@ -424,11 +424,13 @@ command is the worker), runs it in the chosen region, keeps it up, and injects `
 1. Install the CLI and log in (opens the browser; pick the project): `brew install livekit-cli`, then `lk cloud auth`.
 2. Copy `.env.worker.example` to `.env.worker` and fill it in: `OPENAI_API_KEY`, `SARVAM_API_KEY`, the same
    `REDIS_URL` as the web app, and SMTP settings for callback invites. It is git-ignored and never part of the build.
-3. From the repo root: `lk agent create --region ap-south --secrets-file .env.worker`. This registers the agent,
+3. From the repo root: `lk agent create --region ap-south --secrets-file .env.worker --skip-sdk-check`.
+   (`--skip-sdk-check`: the CLI looks for `livekit-agents` only in `requirements.txt`/`pyproject.toml`, but the
+   worker's packages are in `requirements-worker.txt` so Vercel's web app stays small; the image installs them.) This registers the agent,
    writes `livekit.toml` (commit it; it holds no secrets), builds the image remotely and starts it. The build takes a
    few minutes (it downloads the turn-detector model; the limit is 10 minutes).
 4. Check it: `lk agent status` and `lk agent logs` should show `registered worker` for `card-agent`.
-5. Later code changes: `lk agent deploy`. Changed secrets: update them on the agent in the LiveKit Cloud dashboard, or see `lk agent --help` for the secrets command.
+5. Later code changes: `lk agent deploy --skip-sdk-check`. Changed secrets: update them on the agent in the LiveKit Cloud dashboard, or see `lk agent --help` for the secrets command.
 
 The web app needs the same project's `LIVEKIT_URL` (`wss://<project>.livekit.cloud`), `LIVEKIT_API_KEY` and
 `LIVEKIT_API_SECRET`. If no worker is connected, the page ends the call after 20 s with "the voice agent isn't
