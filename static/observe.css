@@ -170,6 +170,15 @@ details.tbl summary { cursor: pointer; color: var(--blue-2); font-weight: 600; }
 .dlg-head h2 { margin: 0; font-size: 16px; color: var(--navy); }
 .prompt-dlg pre { margin: 0; padding: 16px; white-space: pre-wrap; font-size: 12.5px; line-height: 1.5; }
 
+/* ---------------------------------------------------------------- time window */
+.window { display: flex; align-items: center; gap: 8px 12px; flex-wrap: wrap; padding: 10px 14px; font-size: 13.5px; }
+.window label { font-weight: 700; color: var(--navy); }
+.window input { font-size: 14px; padding: 6px 8px; border-radius: 10px; border: 1px solid var(--line); background: var(--soft); color: var(--ink); }
+.window .presets { display: flex; gap: 6px; flex-wrap: wrap; }
+.window .btn.on { background: var(--navy); color: #fff; border-color: var(--navy); }
+.window .muted { margin-left: auto; font-size: 12.5px; }
+.wf-note { font-size: 11.5px; padding: 2px 0 0 4px; }
+
 /* ---------------------------------------------------------------- latency by step */
 .latency { padding: 16px 18px 18px; display: grid; gap: 14px; min-width: 0; }
 .latency > *, .lat-cols > * { min-width: 0; }

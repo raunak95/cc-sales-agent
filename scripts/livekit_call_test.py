@@ -27,9 +27,19 @@ FRAME = SR // 100                     # 10 ms
 
 
 async def speech(client: AsyncOpenAI, text: str) -> np.ndarray:
-    r = await client.audio.speech.create(model="gpt-4o-mini-tts", voice="cedar", input=text, response_format="pcm",
-                                         instructions="Indian English accent, natural pace.")
-    return np.frombuffer(r.content, dtype=np.int16)
+    try:
+        r = await client.audio.speech.create(model="gpt-4o-mini-tts", voice="cedar", input=text, response_format="pcm",
+                                             instructions="Indian English accent, natural pace.")
+        return np.frombuffer(r.content, dtype=np.int16)
+    except Exception:   # OpenAI unavailable: Sarvam's voice instead (MP3 decoded with ffmpeg)
+        import subprocess
+        sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        from app import models
+        lang = "hi-IN" if any("\u0900" <= ch <= "\u097f" for ch in text) else "en-IN"
+        mp3 = await models.text_to_speech("sarvam/bulbul:v3", text, lang, "shubh")
+        pcm = subprocess.run(["ffmpeg", "-loglevel", "error", "-i", "-", "-f", "s16le", "-ac", "1", "-ar", str(SR), "-"],
+                             input=mp3, capture_output=True, check=True).stdout
+        return np.frombuffer(pcm, dtype=np.int16)
 
 
 async def main(lines: list[str]) -> None:
@@ -61,6 +71,8 @@ async def main(lines: list[str]) -> None:
     def on_attrs(changed, participant) -> None:
         if "lk.agent.state" in changed:
             state["agent"] = changed["lk.agent.state"]
+        if "call.reply_ms" in changed:
+            print(f"   [agent measured: replied {int(changed['call.reply_ms'].split(':')[0]) / 1000:.2f} s after the caller stopped]")
 
     @room.on("track_subscribed")
     def on_track(track, pub, participant) -> None:

@@ -10,6 +10,7 @@
     llm: { label: "LLM call", short: "LLM", color: "var(--s-llm)" },
     tool: { label: "Tool call", short: "Tool", color: "var(--s-tool)" },
     tts: { label: "Text-to-speech", short: "TTS", color: "var(--s-tts)" },
+    wait: { label: "End-of-turn wait", short: "Turn end", color: "var(--l-wait)" },
   };
   const OUTCOME_LABEL = {
     application_started: "Application started", callback_booked: "Callback booked",
@@ -26,7 +27,7 @@
     end_of_turn: { label: "End-of-turn wait", color: "var(--l-wait)",
       help: "Silence plus turn detection before the agent starts. Over LiveKit this includes transcription." },
     stt_after_turn: { label: "Transcription after the turn", color: "var(--s-stt)",
-      help: "HTTP fallback only: speech-to-text still running when the pause ended." },
+      help: "Older HTTP-pipeline calls only: speech-to-text still running when the pause ended." },
     agent: { label: "Agent to first words", color: "var(--s-llm)",
       help: "From the start of the agent's turn until the first speakable clause (or the 'one moment' filler) goes to TTS. Includes the LLM's first token, any lookup, and waiting for the first clause to finish." },
     tts: { label: "First clip voiced", color: "var(--s-tts)", help: "Text-to-speech for the first clip." },
@@ -45,6 +46,11 @@
   ];
   const latFilter = { transport: "", input: "voice", lookup: "" };
   let lat = null;            // /api/obs/latency payload
+
+  // "Show from": only calls started (and turns spoken) at or after this time, in seconds; 0 = all time.
+  let since = Number(localStorage.getItem("obsSince")) || 0;
+  const callsInView = () => (list ? list.calls.filter((c) => !since || (c.started_at || 0) >= since) : []);
+  const turnsInView = () => (lat ? lat.turns.filter((r) => !since || (r.ts || 0) >= since) : []);
 
   let token = localStorage.getItem("obsToken") || "";
   let list = null;           // /api/obs/calls payload
@@ -138,6 +144,7 @@
     $("gate").hidden = true;
     $("app").hidden = false;
     $("refreshBtn").hidden = $("promptBtn").hidden = false;
+    renderWindow();
     renderKpis();
     renderLatency();
     renderList();
@@ -146,13 +153,13 @@
   }
 
   function renderKpis() {
-    const calls = list.calls;
+    const calls = callsInView();
     const talked = calls.filter((c) => c.user_turns > 0);
     const apps = calls.filter((c) => c.outcome === "application").length;
     const cbs = calls.filter((c) => c.outcome === "callback").length;
     const scored = calls.filter((c) => c.score != null);
     const avg = scored.length ? Math.round(scored.reduce((a, c) => a + c.score, 0) / scored.length) : null;
-    const spoken = lat ? lat.turns.filter((r) => r.input === "voice") : [];
+    const spoken = turnsInView().filter((r) => r.input === "voice");
     const fa = spoken.length ? spoken.map((r) => r.total) : calls.flatMap((c) => c.first_audio_ms || []);
     const hot = calls.filter((c) => c.lead_temperature === "hot").length;
     const warm = calls.filter((c) => c.lead_temperature === "warm").length;
@@ -166,6 +173,30 @@
       tile("Median reply time", fa.length ? fmtMs(median(fa)) : "–", fa.length ? `end of speech to first audio · p90 ${fmtMs(pct(fa, 0.9))}` : "end of speech to first audio"),
       tile("Hot leads", fmtNum(hot), `${warm} warm`),
     );
+  }
+
+  // ------------------------------------------------------------------ time window ("show from")
+  const pad2 = (n) => String(n).padStart(2, "0");
+  const toLocalInput = (ts) => { const d = new Date(ts * 1000);
+    return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}T${pad2(d.getHours())}:${pad2(d.getMinutes())}`; };
+  function setSince(ts) {
+    since = ts ? Math.floor(ts) : 0;
+    try { since ? localStorage.setItem("obsSince", String(since)) : localStorage.removeItem("obsSince"); } catch { /* ignore */ }
+    renderWindow(); renderKpis(); renderLatency(); renderList();
+  }
+  function renderWindow() {
+    const now = Date.now() / 1000;
+    const today = new Date(); today.setHours(0, 0, 0, 0);
+    const presets = [["Last 15 min", now - 900], ["Last hour", now - 3600], ["Today", today / 1000], ["All time", 0]];
+    const input = h("input", { type: "datetime-local", id: "sinceInput", value: since ? toLocalInput(since) : "",
+      "aria-label": "Show calls from this date and time",
+      onchange: (e) => setSince(e.target.value ? new Date(e.target.value).getTime() / 1000 : 0) });
+    const total = list.calls.length, shown = callsInView().length;
+    $("window").replaceChildren(
+      h("label", { for: "sinceInput" }, "Show calls from"), input,
+      h("div", { class: "presets" }, presets.map(([label, ts]) => h("button", {
+        class: `btn sm${(!ts && !since) ? " on" : ""}`, type: "button", onclick: () => setSince(ts) }, label))),
+      h("span", { class: "muted" }, since ? `${shown} of ${total} calls since ${fmtTime(since)}` : `All ${total} calls`));
   }
 
   // ------------------------------------------------------------------ latency by step
@@ -207,16 +238,16 @@
       h("select", { onchange: (e) => { latFilter[key] = e.target.value; renderLatency(); } },
         opts.map(([v, t]) => h("option", { value: v, selected: latFilter[key] === v }, t))));
     return h("div", { class: "lat-filters" },
-      sel("transport", "Voice path", [["", "All"], ["livekit", "LiveKit"], ["http", "HTTP fallback"]]),
+      sel("transport", "Voice path", [["", "All"], ["livekit", "LiveKit"], ["http", "HTTP (older calls)"]]),
       sel("input", "Turns", [["voice", "Spoken"], ["typed", "Typed"], ["", "All"]]),
       sel("lookup", "Lookups", [["", "All turns"], ["no", "Without a lookup"], ["yes", "With a lookup"]]));
   }
 
   function renderLatency() {
     const el = $("latency");
-    if (!lat || !lat.turns.length) { el.hidden = true; return; }
+    if (!lat) { el.hidden = true; return; }
     el.hidden = false;
-    const rows = lat.turns.filter((r) => (!latFilter.transport || r.transport === latFilter.transport)
+    const rows = turnsInView().filter((r) => (!latFilter.transport || r.transport === latFilter.transport)
       && (!latFilter.input || r.input === latFilter.input)
       && (!latFilter.lookup || r.lookup === (latFilter.lookup === "yes")));
     const head = h("div", { class: "lat-head" },
@@ -288,13 +319,15 @@
 
   function renderList() {
     const f = $("outcomeFilter").value, q = $("search").value.trim().toLowerCase();
-    const calls = list.calls.filter((c) => {
+    const inView = callsInView();
+    const calls = inView.filter((c) => {
       if (f === "none" ? c.outcome && c.outcome !== null : f && c.outcome !== f) return false;
       if (q && !(`${c.id} ${c.summary || ""} ${c.agent_name || ""}`.toLowerCase().includes(q))) return false;
       return true;
     });
-    $("callCount").textContent = `${calls.length} of ${list.calls.length}`;
-    $("noCalls").hidden = list.calls.length > 0;
+    $("callCount").textContent = `${calls.length} of ${inView.length}`;
+    $("noCalls").hidden = inView.length > 0;
+    if (!inView.length) $("noCalls").textContent = since ? `No calls since ${fmtTime(since)}.` : "No calls yet. Make a call on the agent page and it will show up here.";
     $("callList").replaceChildren(...calls.map((c) => {
       const scoreEl = c.score != null ? h("span", { class: "score" }, `${c.score}/100`)
         : h("span", { class: "muted" }, c.eval_status === "running" ? "Evaluating…" : c.user_turns ? "Not evaluated" : "No turns");
@@ -506,7 +539,8 @@
       h("div", { class: "turn-head" },
         h("div", {}, h("b", {}, `T${n}`), h("span", { class: "muted" }, ` · ${fmtTime(t.ts, true)}`)),
         h("div", { class: "chips-row" },
-          h("span", { class: "chip", title: "From the end of the customer's speech (upload) to the first audio" }, `first audio ${fmtMs(tm.first_audio_ms)}`),
+          h("span", { class: "chip", title: "From the moment the caller stopped talking (or sent a typed message) to the first audio of the reply" },
+            `reply ${fmtMs(t.latency ? t.latency.total : tm.first_audio_ms)}`),
           h("span", { class: "chip" }, `total ${fmtMs(tm.total_ms)}`),
           tm.pause_ms != null ? h("span", { class: "chip", title: "Silence the browser waited for before sending the turn (end-of-turn detection)" }, `pause ${fmtMs(tm.pause_ms)}`) : null,
           tm.stt_early_ms != null ? h("span", { class: "chip", title: "Transcribed during the pause; only the part after the pause delays the reply" }, `early STT ${fmtMs(tm.stt_early_ms)} (${fmtMs(tm.stt_wait_ms || 0)} after pause)`) : null,
@@ -516,12 +550,22 @@
         h("div", { class: "say say-user" }, h("span", { class: "who" }, `Customer · ${flags.join(" · ")}`), t.user_text),
         h("div", { class: "say say-agent" }, h("span", { class: "who" }, `Agent · ${t.tone || ""} · ${LANGS[t.reply_language] || t.reply_language || ""}`), t.reply)),
       turnLatency(t),
-      waterfall(spans, tm),
+      waterfall(spans, tm, t.latency),
       spanTable(t, spans));
   }
 
-  function waterfall(spans, tm) {
+  // Time 0 is when the caller stopped talking. Older turns were recorded from the start of the agent's turn
+  // (or the upload), so they're shifted to that clock using the turn's latency breakdown.
+  function waterfall(spans, tm, l) {
     if (!spans.length) return null;
+    if (l && tm.first_audio_ms != null) {
+      const shift = l.total - tm.first_audio_ms;
+      const agentAt = (l.steps.end_of_turn || 0) + (l.steps.stt_after_turn || 0);
+      if (shift) spans = spans.map((s) => ({ ...s, start_ms: (s.start_ms || 0) + shift }));
+      if (agentAt > 0) spans = [{ kind: "wait", name: "End-of-turn wait", start_ms: 0, dur_ms: agentAt,
+        input: "From the caller going quiet to the agent starting: silence, turn detection and (on the HTTP path) the upload and any transcription still running." }, ...spans];
+      tm = { ...tm, first_audio_ms: l.total, total_ms: (tm.total_ms || 0) + shift };
+    }
     const end = Math.max(tm.total_ms || 0, ...spans.map((s) => (s.start_ms || 0) + (s.dur_ms || 0)), 1);
     const step = [250, 500, 1000, 2000, 2500, 5000, 10000].find((s) => end / s <= 5) || Math.ceil(end / 5000) * 1000;
     const max = Math.ceil(end / step) * step;
@@ -533,7 +577,7 @@
     const rows = [];
     spans.forEach((s) => {
       const k = KIND[s.kind] || { label: s.kind, short: s.kind, color: "#999" };
-      const name = s.kind === "tool" ? s.name : s.kind === "llm" ? `${k.short} ${s.name.replace(/-\d{4}-\d{2}-\d{2}$/, "")}` : s.kind === "tts" ? `${k.short} #${++ttsN.n}${/filler/.test(s.name) ? " filler" : ""}` : k.short;
+      const name = s.kind === "wait" ? k.short : s.kind === "tool" ? s.name : s.kind === "llm" ? `${k.short} ${s.name.replace(/-\d{4}-\d{2}-\d{2}$/, "")}` : s.kind === "tts" ? `${k.short} #${++ttsN.n}${/filler/.test(s.name) ? " filler" : ""}` : k.short;
       const endMs = (s.start_ms || 0) + (s.dur_ms || 0);
       const durRight = endMs / max < 0.8;
       const detail = h("div", { class: "span-detail", hidden: true }, spanDetail(s));
@@ -556,6 +600,7 @@
     return h("div", { class: "wf" },
       h("div", { class: "wf-axis" }, h("span", {}, ""), h("div", { class: "wf-ticks" }, ticks,
         fa != null ? h("span", { class: "wf-mark", style: `left:${x(fa)};bottom:-2px;top:auto;height:0` }, h("span", { style: "top:-14px" }, "first audio")) : null)),
+      h("div", { class: "wf-note muted" }, "0 = the caller stopped talking"),
       rows);
   }
 

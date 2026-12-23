@@ -2,9 +2,10 @@
 
 LiveKit owns the real-time voice layer: WebRTC audio (with the browser's echo cancellation), voice activity detection
 (Silero), end-of-turn detection (LiveKit's multilingual turn-detector model), interruptions, and streaming audio and
-transcripts back to the caller. Everything above that is unchanged and shared with the HTTP pipeline in main.py:
-the sales agent (OpenAI Agents SDK, `agent.respond_stream`), the model registry with the Sarvam -> OpenAI fallback,
-the clause-by-clause TTS chunking, conversation memory, traces and the post-call grader.
+transcripts back to the caller. This worker plugs our own pieces into it: Sarvam streaming STT (batch STT as the
+fallback), the sales agent (OpenAI Agents SDK, `agent.respond_stream`), the model registry with the Sarvam -> OpenAI
+fallback, clause-by-clause TTS, conversation memory and traces. The web app (main.py) issues the call tokens and
+runs /observe and the post-call grader.
 
 Run it next to the web app:  python -m livekit.agents start app/voice_worker.py --dev
 """
@@ -41,6 +42,11 @@ from livekit.agents import (  # noqa: E402
 from livekit.agents.utils import AudioBuffer  # noqa: E402
 from livekit.plugins import silero  # noqa: E402
 
+try:  # Sarvam's streaming STT over a WebSocket; without the plugin every utterance is transcribed after it ends
+    from livekit.plugins import sarvam as sarvam_lk  # noqa: E402
+except Exception:  # pragma: no cover
+    sarvam_lk = None
+
 from . import agent, models, storage, traces  # noqa: E402
 from .voice import FILLERS, next_chunk, persona, tts_language  # noqa: E402
 
@@ -54,6 +60,9 @@ log = logging.getLogger("voice_worker")
 AGENT_NAME = os.getenv("LIVEKIT_AGENT_NAME", "card-agent")
 TTS_SAMPLE_RATE = 24000          # Sarvam and OpenAI both return 24 kHz MP3
 STT_SAMPLE_RATE = 16000          # Sarvam STT works best at 16 kHz
+# Stream the caller's audio to Sarvam while they talk (final transcript ~0.4 s after they stop, against ~0.55 s
+# for transcribing each utterance after the VAD has cut it). STT_STREAMING=0 switches back to the batch STT.
+STT_STREAMING = os.getenv("STT_STREAMING", "1").lower() not in ("0", "false", "no")
 
 # "Pause before reply" setting. With the turn detector, min_delay applies when the words sound finished and
 # max_delay when they trail off ("and…", "मतलब…"), so a pause to think isn't cut off.
@@ -82,6 +91,8 @@ class CallState:
     heard_fraction: float | None = None
     last_reply: str = ""
     stt_spans: list = field(default_factory=list)   # set by the STT, consumed by the next turn
+    batch_stt_used: bool = False     # the batch STT (fallback) produced the last transcript and logged its own span
+    stt_stream: object = None        # the live Sarvam stream, flushed as soon as the caller goes quiet
     eou: dict = field(default_factory=dict)
     turn: dict | None = None         # the turn being answered; written to traces once it has been spoken
 
@@ -90,7 +101,8 @@ class CallState:
 class CardSTT(stt.STT):
     """Our STT registry (Sarvam saaras:v4 by default, OpenAI fallback) as a LiveKit STT.
 
-    Not streaming: LiveKit's VAD cuts each utterance and this transcribes it, like the HTTP pipeline's early STT.
+    Batch: LiveKit's VAD cuts each utterance and this transcribes it. The fallback for Sarvam's streaming STT, and
+    the STT for OpenAI models (which have no streaming option here).
     """
 
     def __init__(self, st: CallState) -> None:
@@ -118,11 +130,52 @@ class CardSTT(stt.STT):
         hint = st.language if st.language_known else None
         text, lang = await models.speech_to_text(st.stt_model, wav, "turn.wav", "audio/wav", hint)
         dur = round((time.perf_counter() - t0) * 1000)
+        st.batch_stt_used = True
         st.stt_spans.append({"kind": "stt", "name": st.stt_model, "dur_ms": dur,
                        "input": f"{len(wav) // 1024} KB audio ({frame.duration:.1f} s), language hint {hint or 'auto'}",
                        "output": f"{text} [{lang}]"})
         return stt.SpeechEvent(type=stt.SpeechEventType.FINAL_TRANSCRIPT,
                                alternatives=[stt.SpeechData(language=LanguageCode(lang or "en-IN"), text=text or "")])
+
+
+if sarvam_lk is not None:
+    class _FlushableSarvamSTT(sarvam_lk.STT):
+        """Keeps a handle on its live stream so the worker can flush it when the VAD hears the caller stop.
+        Left alone, Sarvam waits for its own end-of-speech detection, or LiveKit flushes at the end of the turn:
+        either way the final transcript came ~0.7 s after the caller stopped instead of ~0.4 s."""
+        def __init__(self, st: CallState, **kw):
+            super().__init__(**kw)
+            self._st = st
+
+        def stream(self, **kw):
+            s = super().stream(**kw)
+            self._st.stt_stream = s
+            return s
+
+
+def flush_stt(st: CallState) -> None:
+    s = st.stt_stream
+    if s is not None:
+        try:
+            s.flush()
+        except Exception as exc:   # closed stream (reconnect or fallback): the turn still ends via LiveKit's flush
+            log.debug("could not flush STT: %s", exc)
+
+
+def make_stt(st: CallState, vad) -> stt.STT:
+    """Sarvam streaming STT when the call uses a Sarvam model, with our batch STT (Sarvam REST, then OpenAI) as the
+    fallback if the stream fails. OpenAI STT models are batch only."""
+    model = st.stt_model.split("/", 1)
+    if STT_STREAMING and sarvam_lk is not None and model[0] == "sarvam":
+        try:
+            # "unknown" = detect the language of every utterance (the caller may switch language mid-call).
+            # flush_signal: LiveKit flushes the stream when the caller stops, so the final comes without
+            # waiting for Sarvam's own end-of-speech detection (measured ~0.41 s against ~0.67 s).
+            streaming = _FlushableSarvamSTT(st, model=model[1], language="unknown", flush_signal=True)
+            return stt.FallbackAdapter([streaming, CardSTT(st)], vad=vad)
+        except Exception as exc:
+            log.warning("streaming STT unavailable, transcribing each utterance instead: %s", exc)
+    return CardSTT(st)
 
 
 # ----------------------------------------------------------------------------- text-to-speech
@@ -255,6 +308,20 @@ class SalesAgent(Agent):
             return ev["text"]
         return None
 
+    async def _publish_reply_time(self, turn: dict) -> None:
+        """Shown to the caller as "Replied in X s after you stopped talking" (participant attribute `call.reply_ms`)."""
+        await asyncio.sleep(0)
+        eou = turn.get("eou") or self.st.eou or {}
+        pause = eou.get("end_of_utterance_delay")
+        if pause is None or not turn.get("stt_spans"):   # typed turn, or the turn wasn't measured
+            return
+        ms = round((pause + turn["t_first_audio"] - turn["t0"]) * 1000)
+        try:
+            await self.session.room_io.room.local_participant.set_attributes(
+                {"call.reply_ms": f"{ms}:{uuid.uuid4().hex[:6]}"})   # unique, so a repeat value still fires
+        except Exception as exc:
+            log.debug("could not publish reply time: %s", exc)
+
     async def _publish_language(self, lang: str) -> None:
         """Shown as the language chip in the UI (participant attribute `call.language`)."""
         try:
@@ -269,7 +336,7 @@ class SalesAgent(Agent):
 
     async def tts_node(self, text: AsyncIterable[str], model_settings: ModelSettings):
         """Clause-by-clause TTS: the first clip is cut at the first comma, later sentences are voiced in parallel
-        while earlier ones play (the same chunking as the HTTP pipeline), and frames are emitted in order."""
+        while earlier ones play, and frames are emitted in order."""
         st = self.st
         tts_obj: CardTTS = self.session.tts   # type: ignore[assignment]
         queue: asyncio.Queue[asyncio.Task | None] = asyncio.Queue()
@@ -314,6 +381,7 @@ class SalesAgent(Agent):
                 for frame in await task:
                     if turn is not None and turn["t_first_audio"] is None:
                         turn["t_first_audio"] = time.perf_counter()
+                        asyncio.create_task(self._publish_reply_time(turn))
                     yield frame
         finally:
             producer.cancel()
@@ -367,19 +435,30 @@ async def _write_turn(st: CallState, turn: dict, interrupted_after: bool) -> Non
     eou = turn.get("eou") or {}
     tr = final.get("trace") or {}
     stt_spans = turn.get("stt_spans") or []
-    if stt_spans:   # the last piece finished just before the turn ended; earlier pieces are shown at the start
-        stt_spans = [{**sp, "start_ms": -round(eou.get("transcription_delay", 0) * 1000) - 1}
-                     for sp in stt_spans]
+    voice = bool(stt_spans)
+    # The turn's clock starts when the caller stops talking (time 0). The agent starts `pause` later, once the
+    # turn detector has decided they're done; the transcript was ready `transcribed` after they stopped.
+    pause = round(eou.get("end_of_utterance_delay", 0) * 1000) if voice else 0
+    transcribed = round(eou.get("transcription_delay", 0) * 1000) if voice else 0
+    for sp in stt_spans:
+        if sp.get("streaming"):    # audio streamed while they talked; the final came `transcribed` after they stopped
+            sp["start_ms"], sp["dur_ms"] = 0, transcribed
+        else:                      # whole utterance sent after the VAD cut it; it ends when the transcript arrived
+            sp["start_ms"] = transcribed - sp.get("dur_ms", 0)
     stt_span = stt_spans[-1] if stt_spans else None
+    shifted = [{**sp, "start_ms": (sp.get("start_ms") or 0) + pause} for sp in tr.get("spans", []) + turn["tts_spans"]]
     timings = {
-        "pause_ms": round(eou.get("end_of_utterance_delay", 0) * 1000) or None,
-        "stt_ms": stt_span["dur_ms"] if stt_span else None,
+        "pause_ms": pause or None,
+        "stt_ms": (transcribed if stt_span.get("streaming") else stt_span.get("dur_ms")) if stt_span else None,
+        "stt_streaming": True if stt_span and stt_span.get("streaming") else None,
         "stt_pieces": len(stt_spans) if len(stt_spans) > 1 else None,
+        "agent_start_ms": pause or None,
         "agent_first_ms": final.get("first_ms"),
-        "first_audio_ms": round(((turn["t_first_audio"] or time.perf_counter()) - t0) * 1000),
-        "total_ms": round((time.perf_counter() - t0) * 1000),
+        # end of the caller's speech (or the typed message arriving) -> first audio of the reply
+        "first_audio_ms": pause + round(((turn["t_first_audio"] or time.perf_counter()) - t0) * 1000),
+        "total_ms": pause + round((time.perf_counter() - t0) * 1000),
     }
-    spans = stt_spans + tr.get("spans", []) + turn["tts_spans"]
+    spans = stt_spans + shifted
     await traces.add_turn(st.session_id, {
         "user_text": turn["user_text"], "language": turn["language"], "input_mode": "voice" if stt_span else "text",
         "reply": reply.text, "tone": reply.tone, "reply_language": reply.language,
@@ -389,7 +468,7 @@ async def _write_turn(st: CallState, turn: dict, interrupted_after: bool) -> Non
         "timings": {k: v for k, v in timings.items() if v is not None},
         "models": {"stt": st.stt_model if stt_span else "typed", "llm": st.llm_model, "tts": st.tts_model},
         "spans": sorted(spans, key=lambda s: s.get("start_ms", 0)),
-        "cut_off_by_caller": interrupted_after, "transport": "livekit",
+        "cut_off_by_caller": interrupted_after, "transport": "livekit", "clock": "speech_end",
     })
 
 
@@ -418,7 +497,7 @@ async def entrypoint(ctx: JobContext) -> None:
             log.warning("turn detector unavailable, using silence only: %s", exc)
 
     session = AgentSession(
-        stt=CardSTT(st), llm=_AgentsSDK(), tts=CardTTS(st), vad=ctx.proc.userdata["vad"],
+        stt=make_stt(st, ctx.proc.userdata["vad"]), llm=_AgentsSDK(), tts=CardTTS(st), vad=ctx.proc.userdata["vad"],
         turn_handling={
             "turn_detection": turn_detection,
             "endpointing": PAUSES.get(meta.get("pause") or "normal", PAUSES["normal"]),
@@ -436,6 +515,24 @@ async def entrypoint(ctx: JobContext) -> None:
         if getattr(m, "type", "") == "eou_metrics":
             st.eou = {"end_of_utterance_delay": m.end_of_utterance_delay,
                       "transcription_delay": m.transcription_delay}
+            log.info("end of turn: transcript %.0f ms and turn decided %.0f ms after the caller stopped",
+                     m.transcription_delay * 1000, m.end_of_utterance_delay * 1000)
+
+    @session.on("user_state_changed")
+    def _user_state(ev) -> None:   # VAD: the caller went quiet -> get the final transcript now
+        if ev.old_state == "speaking" and ev.new_state != "speaking":
+            flush_stt(st)
+
+    @session.on("user_input_transcribed")
+    def _transcribed(ev) -> None:   # a span for each streamed transcript (the batch STT logs its own)
+        if not ev.is_final or not (ev.transcript or "").strip():
+            return
+        if st.batch_stt_used:
+            st.batch_stt_used = False
+            return
+        st.stt_spans.append({"kind": "stt", "name": f"{st.stt_model} (streaming)", "streaming": True,
+                             "input": "caller's audio, streamed while they spoke; language auto-detected",
+                             "output": f"{ev.transcript} [{ev.language or '?'}]"})
 
     @session.on("conversation_item_added")
     def _item(ev) -> None:

@@ -125,8 +125,8 @@ async def _recent_ids(limit: int) -> list[str]:
 
 # ----------------------------------------------------------------------------- latency breakdown
 # The critical path of one turn, from the end of the caller's speech to the first audio of the reply. The steps
-# follow each other, so they add up to the reply time. Both voice paths (LiveKit and the HTTP fallback) are mapped
-# onto the same steps; older turns are computed from what they recorded, so history is included.
+# follow each other, so they add up to the reply time. Calls from the retired HTTP pipeline ("http" transport) are
+# mapped onto the same steps, and older turns are computed from what they recorded, so history is included.
 LATENCY_STEPS = [
     ("end_of_turn", "End-of-turn wait"),          # silence + turn detection (LiveKit: includes transcription)
     ("stt_after_turn", "Transcription after the turn"),   # HTTP only: STT still running when the pause ended
@@ -146,13 +146,16 @@ def latency(turn: dict) -> dict | None:
     voice = turn.get("input_mode") != "text"
     tts = sorted((sp for sp in spans if sp.get("kind") == "tts"), key=lambda sp: sp.get("start_ms") or 0)
     if transport == "livekit":
-        server_stt, stt_after = 0, 0             # transcription ran inside the end-of-turn wait
-        reply = tm["first_audio_ms"]             # from the start of the agent's turn
+        stt_after = 0                            # transcription ran inside the end-of-turn wait
+        # Newer turns are timed from the end of the caller's speech (clock "speech_end"), so the agent started
+        # `pause` in; older ones from the start of the agent's turn.
+        agent_at = (tm.get("pause_ms") or 0) if turn.get("clock") == "speech_end" else 0
+        reply = tm["first_audio_ms"] - agent_at   # agent start -> first audio
     else:
-        server_stt = tm.get("stt_ms") or 0       # STT on the request path (audio uploaded at the end of the turn)
-        stt_after = (tm.get("stt_wait_ms") or 0) if tm.get("stt_early_ms") is not None else server_stt
-        reply = tm["first_audio_ms"] - server_stt
-    agent = max(0, (tts[0].get("start_ms") or 0) - server_stt) if tts else (tm.get("agent_first_ms") or 0)
+        agent_at = tm.get("stt_ms") or 0         # the agent starts after STT on the request path (upload at turn end)
+        stt_after = (tm.get("stt_wait_ms") or 0) if tm.get("stt_early_ms") is not None else agent_at
+        reply = tm["first_audio_ms"] - agent_at
+    agent = max(0, (tts[0].get("start_ms") or 0) - agent_at) if tts else (tm.get("agent_first_ms") or 0)
     tts_first = tts[0].get("dur_ms") or 0 if tts else 0
     agent = min(agent, reply)
     tts_first = min(tts_first, reply - agent)

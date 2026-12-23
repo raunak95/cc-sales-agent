@@ -3,4 +3,5 @@
 # run it as a long-lived process (Render background worker, Fly, a VM, or LiveKit Cloud agent hosting).
 -r requirements.txt
 livekit-agents[silero,turn-detector]==1.9.1
+livekit-plugins-sarvam==1.9.1
 numpy

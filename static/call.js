@@ -2,14 +2,18 @@
 // cancellation, noise suppression and auto gain. The voice worker (app/voice_worker.py) handles turn detection,
 // interruptions, the agent and the voice. Live transcripts arrive on the "lk.transcription" text streams, and
 // the agent's state (listening / thinking / speaking) is a participant attribute.
-// If the server has no LiveKit settings, the classic HTTP client (app.js) is loaded instead.
+// LiveKit is required: without it the page says so instead of offering a call.
 (async () => {
-  let health = {};
-  try { health = await (await fetch("/api/health")).json(); } catch { /* fall through */ }
-  if (!health.livekit || !window.LivekitClient) {
-    const s = document.createElement("script");
-    s.src = "/static/app.js?v=10";
-    document.body.appendChild(s);
+  let health = null;
+  try { health = await (await fetch("/api/health")).json(); } catch { /* reported below */ }
+  if (!health || !health.livekit || !window.LivekitClient) {
+    const why = !health ? "The server can't be reached right now. Try again in a minute."
+      : !health.livekit ? "Voice calls aren't set up on this server yet (LiveKit isn't configured)."
+      : "The voice library didn't load. Check your connection and reload the page.";
+    document.getElementById("status").textContent = "Calls unavailable";
+    document.getElementById("hint").textContent = why;
+    for (const id of ["mic", "textInput"]) { const el = document.getElementById(id); if (el) el.disabled = true; }
+    const send = document.querySelector("#textForm button"); if (send) send.disabled = true;
     return;
   }
 
@@ -23,7 +27,6 @@
   const langChip = $("langChip"), timerEl = $("timer"), endCallBtn = $("endCall"), latencyEl = $("latency");
   const settingsBtn = $("settingsBtn"), settingsEl = $("settings"), avatarEl = $("avatar"), agentNameEl = $("agentName");
   const canvas = $("viz"), g = canvas.getContext("2d");
-  $("handsfree")?.closest("label")?.setAttribute("hidden", "");   // always hands-free over LiveKit
 
   const LANG_NAMES = {
     "en-IN": "English", "hi-IN": "हिंदी", "bn-IN": "বাংলা", "gu-IN": "ગુજરાતી", "kn-IN": "ಕನ್ನಡ", "ml-IN": "മലയാളം",
@@ -32,7 +35,7 @@
 
   let state = "idle";               // idle | starting | listening | thinking | speaking
   let room = null, sessionId = null, agentName = "Simran", agentIdentity = null;
-  let muted = false, callStart = 0, timerId = null, userStoppedAt = 0;
+  let muted = false, callStart = 0, timerId = null, userStoppedAt = 0, typedAt = false;
   let audioCtx = null, micAnalyser = null, agentAnalyser = null;
   const segments = new Map();       // transcript segment id -> row
   let agentJoined = null, markAgentJoined = () => {};   // resolves once the agent is in the room
@@ -145,6 +148,14 @@
       agentIdentity = participant.identity;
       if (changed["lk.agent.state"]) onAgentState(changed["lk.agent.state"]);
       if (changed["call.language"]) setLanguage(changed["call.language"]);
+      if (changed["call.reply_ms"]) {   // measured by the agent: caller stopped talking -> first audio
+        const ms = parseInt(changed["call.reply_ms"], 10);
+        if (ms > 0) {
+          userStoppedAt = 0;
+          latencyEl.hidden = false;
+          latencyEl.textContent = `Replied ${(ms / 1000).toFixed(1)} s after you stopped talking`;
+        }
+      }
     });
     room.on(LK.RoomEvent.Disconnected, () => { if (sessionId) endCall("The call ended. Tap the mic to start a new call."); });
 
@@ -166,11 +177,11 @@
 
   function onAgentState(s) {
     if (s === "speaking") {
-      if (userStoppedAt) {
+      if (userStoppedAt && typedAt) {   // typed turns; spoken turns get the agent's measurement (call.reply_ms)
         latencyEl.hidden = false;
-        latencyEl.textContent = `Replied ${((performance.now() - userStoppedAt) / 1000).toFixed(1)} s after your words were transcribed`;
-        userStoppedAt = 0;
+        latencyEl.textContent = `Replied ${((performance.now() - userStoppedAt) / 1000).toFixed(1)} s after you sent it`;
       }
+      userStoppedAt = 0; typedAt = false;
       setState("speaking");
     } else if (s === "thinking") setState("thinking");
     else if (s === "listening" || s === "idle") setState("listening");
@@ -235,7 +246,7 @@
       // Text sent before the agent joins reaches nobody, so wait for it (it joins within a few seconds).
       await Promise.race([agentJoined, new Promise((_, no) => setTimeout(() => no(new Error("the agent didn't join")), 20000))]);
       addRow("user", text);
-      userStoppedAt = performance.now();
+      userStoppedAt = performance.now(); typedAt = true;
       await room.localParticipant.sendText(text, { topic: "lk.chat" });
     } catch (err) {
       addNote(`Error: ${err.message}`);

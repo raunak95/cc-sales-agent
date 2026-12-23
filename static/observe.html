@@ -7,7 +7,7 @@
   <meta name="robots" content="noindex" />
   <title>Call observability · Credit Card Sales Agent</title>
   <link rel="stylesheet" href="/static/style.css?v=7" />
-  <link rel="stylesheet" href="/static/observe.css?v=9" />
+  <link rel="stylesheet" href="/static/observe.css?v=10" />
 </head>
 <body class="obs">
   <header class="top">
@@ -46,6 +46,7 @@
   </section>
 
   <main id="app" class="obs-main" hidden>
+    <section class="window card" id="window" aria-label="Time window"></section>
     <section class="kpis" id="kpis" aria-label="Summary"></section>
     <section class="card latency" id="latency" aria-label="Latency by step" hidden></section>
 
@@ -88,6 +89,6 @@
   </dialog>
 
   <div id="tip" class="tip" role="tooltip" hidden></div>
-  <script src="/static/observe.js?v=10"></script>
+  <script src="/static/observe.js?v=12"></script>
 </body>
 </html>

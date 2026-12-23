@@ -35,8 +35,8 @@
 
   <rect class="box" x="410" y="44" width="180" height="96" rx="14"/>
   <text class="t" x="500" y="76">Saaras STT</text>
-  <text class="s" x="500" y="100">each speech segment</text>
-  <text class="s" x="500" y="120">0.2–0.35 s</text>
+  <text class="s" x="500" y="100">streaming, while you talk</text>
+  <text class="s" x="500" y="120">~0.5 s after you stop</text>
 
   <rect class="box" x="606" y="44" width="180" height="96" rx="14"/>
   <text class="t" x="696" y="76">Agent + LLM</text>
