@@ -2,5 +2,8 @@
 __pycache__/
 *.pyc
 .env
+.env.*
+!.env.example
+!.env.worker.example
 data/*.db*
 .vercel

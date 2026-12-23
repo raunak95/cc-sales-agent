@@ -410,13 +410,29 @@ Three parts, all required:
 1. **LiveKit server:** create a LiveKit Cloud project (or self-host `livekit-server`). Its URL, API key and secret
    go into `LIVEKIT_URL`, `LIVEKIT_API_KEY` and `LIVEKIT_API_SECRET` for both services below.
 2. **Web app** (FastAPI): any host, Vercel included. It only serves the page, issues room tokens and hosts `/observe`.
-3. **Voice worker:** a long-running process, which serverless can't host. `render.yaml` defines it as a Render
-   background worker from the same Docker image (`python -m livekit.agents start app/voice_worker.py`). Fly, a VM or
-   LiveKit Cloud's agent hosting work too. It needs `requirements-worker.txt` (LiveKit Agents, Silero, the turn
+3. **Voice worker:** a long-running process, which serverless can't host. The `Dockerfile`'s default command runs it
+   (`python -m livekit.agents start app/voice_worker.py`). LiveKit Cloud's agent hosting is the simplest (below);
+   `render.yaml` also defines it as a Render background worker, and Fly or a VM work too. It needs `requirements-worker.txt` (LiveKit Agents, Silero, the turn
    detector), and the image downloads the models at build time.
 
 Set `REDIS_URL` on both the web app and the worker: they are separate processes, and memory, traces and leads must be
 shared between them.
+
+**Voice worker on LiveKit Cloud (what the live site uses):** LiveKit Cloud builds the `Dockerfile` (its default
+command is the worker), runs it in the chosen region, keeps it up, and injects `LIVEKIT_URL`, `LIVEKIT_API_KEY` and
+`LIVEKIT_API_SECRET` itself. Use `ap-south` (Mumbai): it sits next to Sarvam and Indian callers.
+1. Install the CLI and log in (opens the browser; pick the project): `brew install livekit-cli`, then `lk cloud auth`.
+2. Copy `.env.worker.example` to `.env.worker` and fill it in: `OPENAI_API_KEY`, `SARVAM_API_KEY`, the same
+   `REDIS_URL` as the web app, and SMTP settings for callback invites. It is git-ignored and never part of the build.
+3. From the repo root: `lk agent create --region ap-south --secrets-file .env.worker`. This registers the agent,
+   writes `livekit.toml` (commit it; it holds no secrets), builds the image remotely and starts it. The build takes a
+   few minutes (it downloads the turn-detector model; the limit is 10 minutes).
+4. Check it: `lk agent status` and `lk agent logs` should show `registered worker` for `card-agent`.
+5. Later code changes: `lk agent deploy`. Changed secrets: update them on the agent in the LiveKit Cloud dashboard, or see `lk agent --help` for the secrets command.
+
+The web app needs the same project's `LIVEKIT_URL` (`wss://<project>.livekit.cloud`), `LIVEKIT_API_KEY` and
+`LIVEKIT_API_SECRET`. If no worker is connected, the page ends the call after 20 s with "the voice agent isn't
+running right now".
 
 **Render (Blueprint, included):** push to GitHub → Render → New → Blueprint → select the repo (`render.yaml`) → set
 `OPENAI_API_KEY`, `SARVAM_API_KEY`, `SMTP_USER`, `SMTP_PASSWORD` → open the `https://…onrender.com` URL.

@@ -1,0 +1,12 @@
+# Keep the build context small (LiveKit Cloud caps uploads at 1 GB) and secrets out of the image.
+.git
+.venv
+__pycache__/
+*.pyc
+.env
+.env.*
+!.env.example
+data/*.db*
+docs/
+.vercel
+.claude

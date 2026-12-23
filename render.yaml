@@ -4,6 +4,8 @@ services:
     runtime: docker
     plan: starter
     healthCheckPath: /api/health
+    # The image's default command is the voice worker; this service runs the web app instead.
+    dockerCommand: sh -c "uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000} --proxy-headers --forwarded-allow-ips='*'"
     envVars:
       - key: OPENAI_API_KEY
         sync: false

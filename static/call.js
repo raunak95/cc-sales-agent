@@ -175,6 +175,15 @@
     startTimer();
     hintEl.textContent = "Just talk; there's no need to tap. Talking over the agent interrupts it.";
     setState("thinking", `Connecting you to ${agentName}…`);
+    // No agent within 20 s means no voice worker is running for this LiveKit project: say so instead of waiting forever.
+    const thisRoom = room;
+    let joined = false;
+    agentJoined.then(() => { joined = true; });
+    setTimeout(() => {
+      if (!joined && room === thisRoom) {
+        endCall(`${agentName} couldn't join the call: the voice agent isn't running right now. Please try again later.`);
+      }
+    }, 20000);
   }
 
   function onAgentState(s) {
