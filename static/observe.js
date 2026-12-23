@@ -20,6 +20,32 @@
   const LANGS = { "en-IN": "English", "hi-IN": "Hindi", "bn-IN": "Bengali", "gu-IN": "Gujarati", "kn-IN": "Kannada",
     "ml-IN": "Malayalam", "mr-IN": "Marathi", "od-IN": "Odia", "pa-IN": "Punjabi", "ta-IN": "Tamil", "te-IN": "Telugu" };
 
+  // Critical-path steps of a turn (end of the caller's speech -> first audio), in order. Colours reuse the span
+  // kinds where the step is that work; the two waiting steps are neutral.
+  const STEP = {
+    end_of_turn: { label: "End-of-turn wait", color: "var(--l-wait)",
+      help: "Silence plus turn detection before the agent starts. Over LiveKit this includes transcription." },
+    stt_after_turn: { label: "Transcription after the turn", color: "var(--s-stt)",
+      help: "HTTP fallback only: speech-to-text still running when the pause ended." },
+    agent: { label: "Agent to first words", color: "var(--s-llm)",
+      help: "From the start of the agent's turn until the first speakable clause (or the 'one moment' filler) goes to TTS. Includes the LLM's first token, any lookup, and waiting for the first clause to finish." },
+    tts: { label: "First clip voiced", color: "var(--s-tts)", help: "Text-to-speech for the first clip." },
+    handoff: { label: "Hand-off to playback", color: "var(--l-handoff)",
+      help: "Decoding and queueing the first audio. Network time to the caller isn't measured." },
+  };
+  const STATS = [
+    ["stt", "Speech-to-text (duration)", "ms", "Over LiveKit it runs inside the end-of-turn wait; over HTTP mostly during the pause."],
+    ["llm_first_token", "LLM first token", "ms", "From the LLM call starting to its first token."],
+    ["llm_first_words", "LLM first words", "ms", "From the start of the agent's turn to the first words of the reply text."],
+    ["llm_calls", "LLM calls per turn", "n", "More than one means a tool round trip."],
+    ["tools", "Lookups (tool calls)", "ms", "Turns with a lookup only."],
+    ["guardrail", "Safety check", "ms", "Runs in parallel with the reply; only delays risky-looking messages."],
+    ["tts_clip", "TTS per clip", "ms", "Average over every clip of the reply."],
+    ["whole_reply", "Whole reply voiced", "ms", "From the start of the agent's turn until the last clip is ready."],
+  ];
+  const latFilter = { transport: "", input: "voice", lookup: "" };
+  let lat = null;            // /api/obs/latency payload
+
   let token = localStorage.getItem("obsToken") || "";
   let list = null;           // /api/obs/calls payload
   let current = null;        // selected call (full)
@@ -102,7 +128,7 @@
   // ------------------------------------------------------------------ list
   async function load() {
     try {
-      list = await api("/api/obs/calls");
+      [list, lat] = await Promise.all([api("/api/obs/calls"), api("/api/obs/latency").catch(() => null)]);
     } catch (err) {
       if (err instanceof AuthError) { localStorage.removeItem("obsToken"); return showGate(err.message); }
       $("noCalls").hidden = false;
@@ -113,6 +139,7 @@
     $("app").hidden = false;
     $("refreshBtn").hidden = $("promptBtn").hidden = false;
     renderKpis();
+    renderLatency();
     renderList();
     const id = location.hash.slice(1);
     if (id && (!current || current.id !== id)) select(id);
@@ -125,7 +152,8 @@
     const cbs = calls.filter((c) => c.outcome === "callback").length;
     const scored = calls.filter((c) => c.score != null);
     const avg = scored.length ? Math.round(scored.reduce((a, c) => a + c.score, 0) / scored.length) : null;
-    const fa = calls.flatMap((c) => c.first_audio_ms || []);
+    const spoken = lat ? lat.turns.filter((r) => r.input === "voice") : [];
+    const fa = spoken.length ? spoken.map((r) => r.total) : calls.flatMap((c) => c.first_audio_ms || []);
     const hot = calls.filter((c) => c.lead_temperature === "hot").length;
     const warm = calls.filter((c) => c.lead_temperature === "warm").length;
     const tile = (label, value, sub) => h("div", { class: "kpi" },
@@ -135,9 +163,127 @@
       tile("Leads converted", talked.length ? `${Math.round(((apps + cbs) / talked.length) * 100)}%` : "–",
         `${apps} application${apps === 1 ? "" : "s"} · ${cbs} callback${cbs === 1 ? "" : "s"}`),
       tile("Avg sales score", avg == null ? "–" : `${avg}/100`, `${scored.length} evaluated`),
-      tile("Median reply time", fa.length ? fmtMs(median(fa)) : "–", fa.length ? `to first audio · p90 ${fmtMs(pct(fa, 0.9))}` : "to first audio"),
+      tile("Median reply time", fa.length ? fmtMs(median(fa)) : "–", fa.length ? `end of speech to first audio · p90 ${fmtMs(pct(fa, 0.9))}` : "end of speech to first audio"),
       tile("Hot leads", fmtNum(hot), `${warm} warm`),
     );
+  }
+
+  // ------------------------------------------------------------------ latency by step
+  const mean = (xs) => (xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : null);
+
+  // Every step's numbers over a set of turn breakdowns. Waiting steps only count turns where they apply.
+  function stepStats(rows) {
+    return Object.keys(STEP).map((k) => {
+      const xs = rows.filter((r) => !(k === "end_of_turn" || k === "stt_after_turn") || r.input === "voice")
+        .map((r) => r.steps[k]).filter((v) => v != null);
+      return { key: k, ...STEP[k], n: xs.length, avg: mean(xs), p50: median(xs), p90: pct(xs, 0.9) };
+    }).filter((s) => s.n && s.avg >= 1);
+  }
+
+  function showTipNodes(cx, cy, nodes) {
+    tip.replaceChildren(...nodes.filter(Boolean));
+    tip.hidden = false;
+    const r = tip.getBoundingClientRect();
+    tip.style.left = `${Math.min(window.innerWidth - r.width - 8, cx + 14)}px`;
+    tip.style.top = `${Math.min(window.innerHeight - r.height - 8, cy + 14)}px`;
+  }
+
+  // A horizontal stacked bar of steps. `parts` = [{key, label, color, value, tipLines}]; `scale` = ms for 100%.
+  function stackBar(parts, scale, { big = false, labels = true } = {}) {
+    const total = parts.reduce((a, p) => a + p.value, 0);
+    const max = scale || total || 1;
+    return h("div", { class: `stack${big ? " big" : ""}`, role: "img",
+      "aria-label": parts.map((p) => `${p.label} ${fmtMs(p.value)}`).join(", ") },
+      parts.filter((p) => p.value > 0).map((p) => h("span", {
+        class: "seg", style: `width:${(p.value / max) * 100}%;background:${p.color}`,
+        onpointermove: (e) => showTipNodes(e.clientX, e.clientY, [h("strong", {}, fmtMs(p.value)),
+          h("span", { class: "t-name" }, p.label), ...(p.tipLines || []).map((l) => h("span", {}, l))]),
+        onpointerleave: hideTip,
+      }, labels && p.value / max > 0.09 ? h("em", {}, fmtMs(p.value)) : null)));
+  }
+
+  function latFilters() {
+    const sel = (key, label, opts) => h("label", { class: "lat-filter" }, h("span", {}, label),
+      h("select", { onchange: (e) => { latFilter[key] = e.target.value; renderLatency(); } },
+        opts.map(([v, t]) => h("option", { value: v, selected: latFilter[key] === v }, t))));
+    return h("div", { class: "lat-filters" },
+      sel("transport", "Voice path", [["", "All"], ["livekit", "LiveKit"], ["http", "HTTP fallback"]]),
+      sel("input", "Turns", [["voice", "Spoken"], ["typed", "Typed"], ["", "All"]]),
+      sel("lookup", "Lookups", [["", "All turns"], ["no", "Without a lookup"], ["yes", "With a lookup"]]));
+  }
+
+  function renderLatency() {
+    const el = $("latency");
+    if (!lat || !lat.turns.length) { el.hidden = true; return; }
+    el.hidden = false;
+    const rows = lat.turns.filter((r) => (!latFilter.transport || r.transport === latFilter.transport)
+      && (!latFilter.input || r.input === latFilter.input)
+      && (!latFilter.lookup || r.lookup === (latFilter.lookup === "yes")));
+    const head = h("div", { class: "lat-head" },
+      h("div", {}, h("h2", {}, "Latency by step"),
+        h("p", { class: "muted" }, "Every turn's reply time split into the steps it waited on, from the end of the caller's speech to the first audio. Averaged over the turns below.")),
+      latFilters());
+    if (!rows.length) {
+      el.replaceChildren(head, h("p", { class: "muted pad" }, "No turns match these filters."));
+      return;
+    }
+    const steps = stepStats(rows);
+    const totals = rows.map((r) => r.total);
+    const avgTotal = steps.reduce((a, s) => a + s.avg, 0);
+    const calls = new Set(rows.map((r) => r.call_id)).size;
+    const parts = steps.map((s) => ({ ...s, value: s.avg,
+      tipLines: [`median ${fmtMs(s.p50)} · p90 ${fmtMs(s.p90)}`, `${Math.round((s.avg / avgTotal) * 100)}% of the reply time`, s.help] }));
+
+    const headline = h("div", { class: "lat-headline" },
+      h("div", { class: "lat-total" }, h("span", { class: "k-label" }, "Average reply time"),
+        h("b", {}, fmtMs(avgTotal)),
+        h("span", { class: "muted" }, `median ${fmtMs(median(totals))} · p90 ${fmtMs(pct(totals, 0.9))} · ${rows.length} turn${rows.length === 1 ? "" : "s"} in ${calls} call${calls === 1 ? "" : "s"}`)),
+      h("div", { class: "lat-bar" }, stackBar(parts, avgTotal, { big: true }),
+        h("div", { class: "lat-legend" }, steps.map((s) => h("span", {}, h("i", { style: `background:${s.color}` }), `${s.label} `, h("b", {}, fmtMs(s.avg)))))));
+
+    const table = h("div", { class: "scroll" }, h("table", { class: "lat-table" },
+      h("thead", {}, h("tr", {}, ["Step", "Average", "Median", "p90", "Share", "Turns"].map((c, i) => h("th", { class: i ? "num" : null }, c)))),
+      h("tbody", {},
+        steps.map((s) => h("tr", { title: s.help },
+          h("td", {}, h("i", { class: "sw", style: `background:${s.color}` }), s.label),
+          h("td", { class: "num" }, fmtMs(s.avg)), h("td", { class: "num" }, fmtMs(s.p50)), h("td", { class: "num" }, fmtMs(s.p90)),
+          h("td", { class: "num" }, `${Math.round((s.avg / avgTotal) * 100)}%`), h("td", { class: "num" }, fmtNum(s.n)))),
+        h("tr", { class: "total" }, h("td", {}, "Reply time (end of speech to first audio)"),
+          h("td", { class: "num" }, fmtMs(mean(totals))), h("td", { class: "num" }, fmtMs(median(totals))),
+          h("td", { class: "num" }, fmtMs(pct(totals, 0.9))), h("td", { class: "num" }, "100%"), h("td", { class: "num" }, fmtNum(rows.length)))),
+    ));
+
+    const support = h("div", { class: "scroll" }, h("table", { class: "lat-table" },
+      h("thead", {}, h("tr", {}, ["Supporting work (overlaps the steps above)", "Average", "Median", "p90", "Turns"].map((c, i) => h("th", { class: i ? "num" : null }, c)))),
+      h("tbody", {}, STATS.map(([k, label, unit, help]) => {
+        const xs = rows.map((r) => r.stats[k]).filter((v) => v != null);
+        if (!xs.length) return null;
+        const f = unit === "n" ? (v) => (v == null ? "–" : v.toFixed(1)) : fmtMs;
+        return h("tr", { title: help }, h("td", {}, label), h("td", { class: "num" }, f(mean(xs))),
+          h("td", { class: "num" }, f(median(xs))), h("td", { class: "num" }, f(pct(xs, 0.9))), h("td", { class: "num" }, fmtNum(xs.length)));
+      }))));
+
+    el.replaceChildren(head, headline, h("div", { class: "lat-cols" },
+      h("div", {}, h("h3", {}, "Each turn, most recent last"), trend(rows)),
+      h("div", {}, table, support)));
+  }
+
+  // Recent turns as stacked columns, one per turn, so a slow step stands out. Click a column to open its call.
+  function trend(rows) {
+    const recent = [...rows].sort((a, b) => (a.ts || 0) - (b.ts || 0)).slice(-40);
+    const max = Math.max(...recent.map((r) => r.total), 1);
+    return h("div", { class: "trend" },
+      h("div", { class: "trend-scale" }, h("span", {}, fmtMs(max)), h("span", {}, "0")),
+      h("div", { class: "trend-cols" }, recent.map((r) => h("button", {
+        class: "trend-col", type: "button", "aria-label": `Turn at ${fmtTime(r.ts, true)}: ${fmtMs(r.total)}`,
+        onclick: () => { tab = "turns"; select(r.call_id, true); },
+        onpointermove: (e) => showTipNodes(e.clientX, e.clientY, [h("strong", {}, fmtMs(r.total)),
+          h("span", { class: "t-name" }, `${fmtTime(r.ts, true)} · ${r.transport === "livekit" ? "LiveKit" : "HTTP"} · ${r.input}${r.lookup ? " · lookup" : ""}`),
+          ...Object.keys(STEP).filter((k) => r.steps[k] >= 1).map((k) => h("span", {}, `${STEP[k].label}: ${fmtMs(r.steps[k])}`)),
+          h("span", { class: "t-name" }, "Click to open the call")]),
+        onpointerleave: hideTip,
+      }, h("span", { class: "trend-stack", style: `height:${(r.total / max) * 100}%` },
+        Object.keys(STEP).filter((k) => r.steps[k] >= 1).map((k) => h("i", { style: `flex:${r.steps[k]} 0 0;background:${STEP[k].color}` })))))));
   }
 
   function renderList() {
@@ -316,9 +462,32 @@
       h("div", { class: "legend", "aria-label": "Span colours" },
         Object.values(KIND).map((k) => h("span", {}, h("i", { style: `background:${k.color}` }), k.label)),
         h("span", {}, h("i", { style: "background:none;border-left:2px dashed var(--navy);width:2px;border-radius:0" }), "First audio")),
+      callLatency(c),
       h("div", { class: "turn", style: "border-style:dashed" }, h("div", { class: "turn-convo" },
         h("div", { class: "say say-agent" }, h("span", { class: "who" }, "T0 · Agent opening"), c.greeting || "(greeting)"))),
       c.turn_list.map((t, i) => turnCard(t, i + 1)));
+  }
+
+  function callLatency(c) {
+    const rows = c.turn_list.map((t) => t.latency).filter(Boolean);
+    if (!rows.length) return null;
+    const steps = stepStats(rows);
+    const avg = steps.reduce((a, s) => a + s.avg, 0);
+    return h("div", { class: "call-lat" },
+      h("div", { class: "call-lat-head" }, h("b", {}, "Average reply time in this call "), h("span", {}, fmtMs(avg)),
+        h("span", { class: "muted" }, ` over ${rows.length} turn${rows.length === 1 ? "" : "s"}`)),
+      stackBar(steps.map((s) => ({ ...s, value: s.avg, tipLines: [`median ${fmtMs(s.p50)} · p90 ${fmtMs(s.p90)}`] })), avg),
+      h("div", { class: "lat-legend" }, steps.map((s) => h("span", {}, h("i", { style: `background:${s.color}` }), `${s.label} `, h("b", {}, fmtMs(s.avg))))));
+  }
+
+  function turnLatency(t) {
+    const l = t.latency;
+    if (!l) return null;
+    const parts = Object.keys(STEP).filter((k) => l.steps[k] >= 1).map((k) => ({ key: k, ...STEP[k], value: l.steps[k], tipLines: [STEP[k].help] }));
+    return h("div", { class: "turn-lat" },
+      h("span", { class: "turn-lat-label" }, "Reply time ", h("b", {}, fmtMs(l.total))),
+      stackBar(parts, null, { labels: true }),
+      h("span", { class: "turn-lat-parts muted" }, parts.map((p) => `${p.label.toLowerCase()} ${fmtMs(p.value)}`).join(" · ")));
   }
 
   function turnCard(t, n) {
@@ -346,6 +515,7 @@
       h("div", { class: "turn-convo" },
         h("div", { class: "say say-user" }, h("span", { class: "who" }, `Customer · ${flags.join(" · ")}`), t.user_text),
         h("div", { class: "say say-agent" }, h("span", { class: "who" }, `Agent · ${t.tone || ""} · ${LANGS[t.reply_language] || t.reply_language || ""}`), t.reply)),
+      turnLatency(t),
       waterfall(spans, tm),
       spanTable(t, spans));
   }

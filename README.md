@@ -254,7 +254,15 @@ Open `/observe` (also linked as **Observe** in the agent's header). It asks for 
 transcripts and customer details.
 
 - **Summary tiles:** calls, lead conversion rate (applications and callbacks over calls with a conversation),
-  average sales score, median and p90 time to first audio, hot leads.
+  average sales score, median and p90 reply time (end of the caller's speech to first audio), hot leads.
+- **Latency by step:** every turn's reply time (end of the caller's speech to the first audio) split into the steps
+  it waited on: end-of-turn wait, transcription still running after the turn (HTTP fallback only), agent to first
+  words (LLM, lookups, waiting for the first clause), first clip voiced, and hand-off to playback. The steps add up
+  to the reply time. The panel shows the average split, a table with average, median, p90 and share per step, the
+  supporting work that overlaps them (STT duration, LLM first token, safety check, lookups, TTS per clip), and a
+  column per recent turn (click one to open its call). Filters: voice path (LiveKit or HTTP), spoken or typed turns,
+  and with or without a lookup. Each call also shows its own average split, and each turn its own bar. Both voice
+  paths are mapped onto the same steps by `traces.latency`, which also works on turns recorded before it existed.
 - **Calls list:** outcome, sales score, turns, duration, language and LLM, with filters and search.
 - **Sales evaluation tab:** overall score, outcome, lead temperature, conversion likelihood, card pitched versus
   best-fit card, a customer profile, a scorecard, strengths, top improvements, missed opportunities, compliance flags,
@@ -343,7 +351,8 @@ The overall score (0–100) is weighted to conversion, and compliance problems c
 | `POST` | `/api/text` | `{session_id, text, language, voice, interrupted, heard_fraction, turn_id, llm, tts}` | same stream (typed fallback; still answered by voice) |
 | `POST` | `/api/session/end` | `{session_id}` | marks the call ended and grades it (the UI doesn't wait) |
 | `GET` | `/api/obs/calls` | header `X-Admin-Token` | call summaries, model options, evaluation criteria |
-| `GET` | `/api/obs/calls/{id}` | header `X-Admin-Token` | full call: turns with spans, evaluation |
+| `GET` | `/api/obs/calls/{id}` | header `X-Admin-Token` | full call: turns with spans and a per-step `latency` breakdown, evaluation |
+| `GET` | `/api/obs/latency?limit=200` | header `X-Admin-Token` | per-step latency of every turn in the most recent calls (the page averages it) |
 | `POST` | `/api/obs/calls/{id}/evaluate` | `{model}`, header `X-Admin-Token` | re-grade the call |
 | `GET` | `/api/obs/prompt` | header `X-Admin-Token` | the live system prompt |
 | `GET` | `/api/leads?token=` | | captured applications and callbacks |

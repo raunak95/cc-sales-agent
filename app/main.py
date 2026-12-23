@@ -534,6 +534,14 @@ async def obs_call(call_id: str, x_admin_token: str | None = Header(None)):
     return call
 
 
+@app.get("/api/obs/latency")
+async def obs_latency(x_admin_token: str | None = Header(None), limit: int = 200):
+    """Per-step latency of every turn in the recent calls; the page averages it by transport, input and lookups."""
+    _admin(x_admin_token)
+    return {"steps": [{"key": k, "label": label} for k, label in traces.LATENCY_STEPS],
+            "turns": await traces.latency_rows(max(1, min(limit, 500)))}
+
+
 class EvalRequest(BaseModel):
     model: str | None = None
 

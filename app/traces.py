@@ -123,6 +123,79 @@ async def _recent_ids(limit: int) -> list[str]:
     return await asyncio.to_thread(q)
 
 
+# ----------------------------------------------------------------------------- latency breakdown
+# The critical path of one turn, from the end of the caller's speech to the first audio of the reply. The steps
+# follow each other, so they add up to the reply time. Both voice paths (LiveKit and the HTTP fallback) are mapped
+# onto the same steps; older turns are computed from what they recorded, so history is included.
+LATENCY_STEPS = [
+    ("end_of_turn", "End-of-turn wait"),          # silence + turn detection (LiveKit: includes transcription)
+    ("stt_after_turn", "Transcription after the turn"),   # HTTP only: STT still running when the pause ended
+    ("agent", "Agent to first words"),            # turn start until the first speakable text (or filler) reaches TTS
+    ("tts", "First clip voiced"),                 # TTS of the first clip
+    ("handoff", "Hand-off to playback"),          # decoding, queueing and sending the first audio
+]
+
+
+def latency(turn: dict) -> dict | None:
+    """Per-step latency of one turn, or None if it didn't record enough (e.g. no audio was produced)."""
+    tm = turn.get("timings") or {}
+    spans = turn.get("spans") or []
+    if tm.get("first_audio_ms") is None:
+        return None
+    transport = turn.get("transport") or tm.get("transport") or "http"
+    voice = turn.get("input_mode") != "text"
+    tts = sorted((sp for sp in spans if sp.get("kind") == "tts"), key=lambda sp: sp.get("start_ms") or 0)
+    if transport == "livekit":
+        server_stt, stt_after = 0, 0             # transcription ran inside the end-of-turn wait
+        reply = tm["first_audio_ms"]             # from the start of the agent's turn
+    else:
+        server_stt = tm.get("stt_ms") or 0       # STT on the request path (audio uploaded at the end of the turn)
+        stt_after = (tm.get("stt_wait_ms") or 0) if tm.get("stt_early_ms") is not None else server_stt
+        reply = tm["first_audio_ms"] - server_stt
+    agent = max(0, (tts[0].get("start_ms") or 0) - server_stt) if tts else (tm.get("agent_first_ms") or 0)
+    tts_first = tts[0].get("dur_ms") or 0 if tts else 0
+    agent = min(agent, reply)
+    tts_first = min(tts_first, reply - agent)
+    steps = {
+        "end_of_turn": (tm.get("pause_ms") or 0) if voice else 0,
+        "stt_after_turn": stt_after if voice else 0,
+        "agent": agent,
+        "tts": tts_first,
+        "handoff": max(0, reply - agent - tts_first),
+    }
+    by_kind: dict[str, list[dict]] = {}
+    for sp in spans:
+        by_kind.setdefault(sp.get("kind"), []).append(sp)
+    llm = by_kind.get("llm", [])
+    tools = by_kind.get("tool", [])
+    stt_dur = tm.get("stt_early_ms") if tm.get("stt_early_ms") is not None else tm.get("stt_ms")
+    stats = {   # supporting work, partly in parallel with the critical path
+        "stt": stt_dur if voice and stt_dur else None,
+        "llm_first_words": tm.get("agent_first_ms"),
+        "llm_first_token": llm[0].get("ttft_ms") if llm and llm[0].get("ttft_ms") is not None else None,
+        "llm_calls": len(llm) or None,
+        "tools": sum(sp.get("dur_ms") or 0 for sp in tools) if tools else None,
+        "guardrail": by_kind["guardrail"][0].get("dur_ms") if by_kind.get("guardrail") else None,
+        "tts_clip": round(sum(sp.get("dur_ms") or 0 for sp in tts) / len(tts)) if tts else None,
+        "whole_reply": tm.get("total_ms"),
+    }
+    return {"transport": transport, "input": "voice" if voice else "typed", "lookup": bool(tools),
+            "steps": steps, "total": sum(steps.values()), "stats": stats}
+
+
+async def latency_rows(limit: int = 200) -> list[dict]:
+    """The latency breakdown of every turn in the most recent `limit` calls, newest call first."""
+    ids = await _recent_ids(limit)
+    turn_lists = await asyncio.gather(*(_load_turns(i) for i in ids))
+    rows = []
+    for cid, turns in zip(ids, turn_lists):
+        for t in turns:
+            lat = latency(t)
+            if lat:
+                rows.append({"call_id": cid, "ts": t.get("ts"), **lat})
+    return rows
+
+
 # ----------------------------------------------------------------------------- public API
 _OUTCOME_RANK = {"application": 3, "callback": 2, "blocked": 1, None: 0}
 
@@ -190,7 +263,10 @@ async def get_call(call_id: str) -> dict | None:
     call = await _load_call(call_id)
     if call is None:
         return None
-    return {**call, "turn_list": await _load_turns(call_id)}
+    turns = await _load_turns(call_id)
+    for t in turns:
+        t["latency"] = latency(t)
+    return {**call, "turn_list": turns}
 
 
 async def list_calls(limit: int = 200) -> list[dict]:
