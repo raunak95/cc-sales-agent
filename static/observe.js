@@ -37,7 +37,7 @@
   };
   const STATS = [
     ["stt", "Speech-to-text (duration)", "ms", "Over LiveKit it runs inside the end-of-turn wait; over HTTP mostly during the pause."],
-    ["llm_first_token", "LLM first token", "ms", "From the LLM call starting to its first token."],
+    ["llm_first_token", "LLM first token", "ms", "From the agent's request going out to OpenAI's first token (includes waiting for OpenAI to start). Calls before 24 Dec 2026 timed it from OpenAI's first event, so they read ~0.3–1 s lower."],
     ["llm_first_words", "LLM first words", "ms", "From the start of the agent's turn to the first words of the reply text."],
     ["llm_calls", "LLM calls per turn", "n", "More than one means a tool round trip."],
     ["tools", "Lookups (tool calls)", "ms", "Turns with a lookup only."],
@@ -148,6 +148,7 @@
     renderWindow();
     renderKpis();
     renderLatency();
+    renderSessions();
     renderList();
     const id = location.hash.slice(1);
     if (id && (!current || current.id !== id)) select(id);
@@ -183,7 +184,7 @@
   function setSince(ts) {
     since = ts ? Math.floor(ts) : 0;
     try { since ? localStorage.setItem("obsSince", String(since)) : localStorage.removeItem("obsSince"); } catch { /* ignore */ }
-    renderWindow(); renderKpis(); renderLatency(); renderList();
+    renderWindow(); renderKpis(); renderLatency(); renderSessions(); renderList();
   }
   function renderWindow() {
     const now = Date.now() / 1000;
@@ -316,6 +317,107 @@
         onpointerleave: hideTip,
       }, h("span", { class: "trend-stack", style: `height:${(r.total / max) * 100}%` },
         Object.keys(STEP).filter((k) => r.steps[k] >= 1).map((k) => h("i", { style: `flex:${r.steps[k]} 0 0;background:${STEP[k].color}` })))))));
+  }
+
+  // ------------------------------------------------------------------ sessions: tokens, cost, latency
+  const fmtUsd = (v) => (v == null ? "–" : v < 0.01 ? `$${v.toFixed(4)}` : `$${v.toFixed(3)}`);
+  const fmtK = (n) => (n == null ? "–" : n >= 1000 ? `${(n / 1000).toFixed(n >= 100000 ? 0 : 1)}k` : String(n));
+  const TOK = {
+    cached: { label: "Cached input", color: "var(--tok-cached)" },
+    fresh: { label: "New input", color: "var(--s-llm)" },
+    output: { label: "Output", color: "var(--tok-out)" },
+  };
+
+  // One row per call: summed tokens and cost, averaged latencies, over the turns in view.
+  function sessionRows(turns) {
+    const by = new Map();
+    for (const r of turns) {
+      if (!by.has(r.call_id)) by.set(r.call_id, []);
+      by.get(r.call_id).push(r);
+    }
+    return [...by.entries()].map(([id, rs]) => {
+      const tok = rs.reduce((a, r) => { const t = r.tokens || {}; a.input += t.input || 0; a.cached += t.cached || 0; a.output += t.output || 0; return a; }, { input: 0, cached: 0, output: 0 });
+      const costs = rs.map((r) => r.cost_usd);
+      const ttft = rs.map((r) => r.stats.llm_first_token).filter((v) => v != null);
+      const totals = rs.map((r) => r.total);
+      const voice = rs.filter((r) => r.input === "voice");
+      const avgOf = (xs) => mean(xs.filter((v) => v != null));
+      return {
+        id, start: Math.min(...rs.map((r) => r.ts || Infinity)), turns: rs.length, tok,
+        cost: costs.some((c) => c == null) ? null : costs.reduce((a, b) => a + b, 0),
+        ttft: mean(ttft), ttftExact: rs.every((r) => r.ttft_from_request),
+        reply: mean(totals), replyP50: median(totals), replyMax: Math.max(...totals),
+        eot: avgOf(voice.map((r) => r.steps.end_of_turn)), agent: avgOf(rs.map((r) => r.steps.agent)),
+        tts: avgOf(rs.map((r) => r.steps.tts)), guard: avgOf(rs.map((r) => r.stats.guardrail)),
+      };
+    }).sort((a, b) => a.start - b.start);
+  }
+
+  // Columns per session, most recent last; `parts(s)` = [{key, value}] stacked bottom-up. Click opens the call.
+  function sessionColumns(rows, parts, fmt, title) {
+    const max = Math.max(...rows.map((s) => parts(s).reduce((a, p) => a + p.value, 0)), 1);
+    return h("div", { class: "sess-chart" }, h("h3", {}, title),
+      h("div", { class: "trend" },
+        h("div", { class: "trend-scale" }, h("span", {}, fmt(max)), h("span", {}, "0")),
+        h("div", { class: "trend-cols" }, rows.map((s) => {
+          const ps = parts(s), sum = ps.reduce((a, p) => a + p.value, 0);
+          return h("button", {
+            class: "trend-col", type: "button", "aria-label": `Session at ${fmtTime(s.start)}: ${fmt(sum)}`,
+            onclick: () => { tab = "turns"; select(s.id, true); },
+            onpointermove: (e) => showTipNodes(e.clientX, e.clientY, [h("strong", {}, fmt(sum)),
+              h("span", { class: "t-name" }, `${fmtTime(s.start)} · ${s.turns} turn${s.turns === 1 ? "" : "s"}`),
+              ...ps.map((p) => h("span", {}, `${TOK[p.key].label}: ${fmt(p.value)}`)),
+              h("span", {}, `Cost ${fmtUsd(s.cost)}`), h("span", { class: "t-name" }, "Click to open the call")]),
+            onpointerleave: hideTip,
+          }, h("span", { class: "trend-stack", style: `height:${(sum / max) * 100}%` },
+            ps.filter((p) => p.value > 0).map((p) => h("i", { style: `flex:${p.value} 0 0;background:${TOK[p.key].color}` }))));
+        }))),
+      h("div", { class: "lat-legend" }, parts(rows[0]).map((p) =>
+        h("span", {}, h("i", { style: `background:${TOK[p.key].color}` }), TOK[p.key].label))));
+  }
+
+  function renderSessions() {
+    const el = $("sessions");
+    if (!lat) { el.hidden = true; return; }
+    el.hidden = false;
+    const all = sessionRows(turnsInView());
+    const head = h("div", { class: "lat-head" }, h("div", {}, h("h2", {}, "Sessions: tokens, cost and latency"),
+      h("p", { class: "muted" }, "One row per call in the time window. Tokens and cost are the sales agent's OpenAI calls at OpenAI's list prices; the safety check (~250 tokens a turn) and Sarvam speech aren't included.")));
+    if (!all.length) { el.replaceChildren(head, h("p", { class: "muted pad" }, "No sessions in this time window.")); return; }
+    const rows = all.slice(-30);
+    const priced = all.filter((s) => s.cost != null);
+    const sum = (xs) => xs.reduce((a, b) => a + b, 0);
+    const tIn = sum(all.map((s) => s.tok.input)), tCached = sum(all.map((s) => s.tok.cached));
+    const kpi = (label, value, sub) => h("div", { class: "sess-kpi" }, h("span", { class: "k-label" }, label), h("b", {}, value), sub ? h("span", { class: "muted" }, sub) : null);
+    const kpis = h("div", { class: "sess-kpis" },
+      kpi("Sessions", fmtNum(all.length), `${fmtNum(sum(all.map((s) => s.turns)))} turns`),
+      kpi("Cost per session", fmtUsd(priced.length ? sum(priced.map((s) => s.cost)) / priced.length : null),
+        priced.length ? `${fmtUsd(sum(priced.map((s) => s.cost)))} in total` : "model not priced"),
+      kpi("Input tokens per session", fmtK(Math.round(tIn / all.length)), `${tIn ? Math.round((tCached / tIn) * 100) : 0}% cached`),
+      kpi("Output tokens per session", fmtK(Math.round(sum(all.map((s) => s.tok.output)) / all.length))),
+      kpi("Time to first token", fmtMs(mean(all.map((s) => s.ttft).filter((v) => v != null))), "average per session"),
+      kpi("Reply time", fmtMs(mean(all.map((s) => s.reply))), "average per session"));
+    const charts = h("div", { class: "sess-charts" },
+      sessionColumns(rows, (s) => [{ key: "cached", value: s.tok.cached }, { key: "fresh", value: s.tok.input - s.tok.cached }], fmtK, "Input tokens per session"),
+      sessionColumns(rows, (s) => [{ key: "output", value: s.tok.output }], fmtK, "Output tokens per session"));
+    const cols = [["Session", null], ["Turns", "num"], ["Input", "num"], ["Cached", "num"], ["Output", "num"], ["Cost", "num"],
+      ["First token", "num", "Average time to the first token, from the request going out"], ["Reply avg", "num"], ["Reply median", "num"],
+      ["Reply max", "num"], ["End of turn", "num"], ["Agent", "num", "Agent to first words"], ["TTS", "num", "First clip voiced"],
+      ["Safety check", "num", "Runs alongside the reply"]];
+    const open = (id) => { tab = "turns"; select(id, true); };
+    const table = h("div", { class: "scroll" }, h("table", { class: "lat-table sess-table" },
+      h("thead", {}, h("tr", {}, cols.map(([c, cls, t]) => h("th", { class: cls, title: t }, c)))),
+      h("tbody", {}, [...all].reverse().map((s) => h("tr", { class: "clickable", tabindex: "0", title: "Open the call",
+        onclick: () => open(s.id), onkeydown: (e) => { if (e.key === "Enter") open(s.id); } },
+        h("td", {}, fmtTime(s.start)), h("td", { class: "num" }, fmtNum(s.turns)),
+        h("td", { class: "num" }, fmtNum(s.tok.input)), h("td", { class: "num" }, fmtNum(s.tok.cached)), h("td", { class: "num" }, fmtNum(s.tok.output)),
+        h("td", { class: "num" }, fmtUsd(s.cost)),
+        h("td", { class: "num", title: s.ttftExact ? null : "Older turns: timed from OpenAI's first event, so lower than the real wait" }, `${fmtMs(s.ttft)}${s.ttftExact ? "" : "*"}`),
+        h("td", { class: "num" }, fmtMs(s.reply)), h("td", { class: "num" }, fmtMs(s.replyP50)), h("td", { class: "num" }, fmtMs(s.replyMax)),
+        h("td", { class: "num" }, fmtMs(s.eot)), h("td", { class: "num" }, fmtMs(s.agent)), h("td", { class: "num" }, fmtMs(s.tts)),
+        h("td", { class: "num" }, fmtMs(s.guard)))))));
+    const note = all.some((s) => !s.ttftExact) ? h("p", { class: "muted small" }, "* Timed from OpenAI's first event (older calls), so the first token reads lower than the real wait.") : null;
+    el.replaceChildren(head, kpis, charts, table, note);
   }
 
   function renderList() {
@@ -510,8 +612,20 @@
     return h("div", { class: "call-lat" },
       h("div", { class: "call-lat-head" }, h("b", {}, "Average reply time in this call "), h("span", {}, fmtMs(avg)),
         h("span", { class: "muted" }, ` over ${rows.length} turn${rows.length === 1 ? "" : "s"}`)),
+      callUsage(rows),
       stackBar(steps.map((s) => ({ ...s, value: s.avg, tipLines: [`median ${fmtMs(s.p50)} · p90 ${fmtMs(s.p90)}`] })), avg),
       h("div", { class: "lat-legend" }, steps.map((s) => h("span", {}, h("i", { style: `background:${s.color}` }), `${s.label} `, h("b", {}, fmtMs(s.avg))))));
+  }
+
+  // Tokens, cost and time to first token for the whole call (same numbers as its row in the Sessions table).
+  function callUsage(rows) {
+    const s = sessionRows(rows.map((r) => ({ ...r, call_id: "this" })))[0];
+    if (!s) return null;
+    const item = (label, value) => h("span", {}, `${label} `, h("b", {}, value));
+    return h("div", { class: "call-usage" },
+      item("Input", `${fmtNum(s.tok.input)} (${fmtNum(s.tok.cached)} cached)`), item("Output", fmtNum(s.tok.output)),
+      item("Cost", fmtUsd(s.cost)), item("First token", `${fmtMs(s.ttft)}${s.ttftExact ? "" : "*"}`),
+      item("Reply median", fmtMs(s.replyP50)), item("Reply max", fmtMs(s.replyMax)));
   }
 
   function turnLatency(t) {

@@ -11,7 +11,8 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import AsyncIterator, Literal
 
-from agents import Agent, RunConfig, RunContextWrapper, Runner, function_tool, gen_trace_id
+from agents import Agent, RunConfig, RunContextWrapper, RunHooks, Runner, function_tool, gen_trace_id
+from agents.run import CallModelData, ModelInputData
 from pydantic import BaseModel, Field
 
 from . import kb, leads, models, storage
@@ -403,26 +404,18 @@ def schedule_callback(
 
 
 # ----------------------------------------------------------------------------- guardrail
-class SafetyVerdict(BaseModel):
-    illegal_intent: bool = Field(description="True only if the user wants help with an illegal/fraudulent use.")
-    reason: str
-
-
-guardrail_agent = Agent(
-    name="Credit card misuse classifier",
-    model=GUARDRAIL_MODEL,
-    instructions=(
-        "You review the LATEST user message sent to a bank's credit card sales assistant (earlier turns are "
-        "context). Set illegal_intent=true ONLY if the user is seeking a card or help for an illegal or fraudulent "
-        "purpose, for example: money laundering or routing other people's money, terror financing, buying drugs, "
-        "weapons or other illegal goods, illegal betting or gambling, applying with fake/borrowed documents or "
-        "someone else's identity, faking income or evading KYC, tax evasion, card cash-out/rotation schemes, "
-        "chargeback or refund fraud, using a card with no intention to repay, or cheating the bank. "
-        "Ordinary questions are NOT illegal, including fees, interest, cash withdrawal, international use, credit "
-        "limits, rent payments, low credit score, or asking what is allowed. Be strict about false positives."
-    ),
-    output_type=SafetyVerdict,
-    model_settings=models.llm_settings(GUARDRAIL_MODEL, GUARDRAIL_REASONING_EFFORT, None),
+# The misuse classifier answers one word, streamed, and is read as soon as that word arrives. Measured on the same
+# model: ~0.5 s, versus ~2.2 s for the earlier structured {illegal_intent, reason} answer, which waited for the whole
+# response (~0.7 s of that) and for the written reason (~0.6 s).
+GUARDRAIL_INSTRUCTIONS = (
+    "You review the LATEST user message sent to a bank's credit card sales assistant. Answer YES ONLY if the user "
+    "is seeking a card or help for an illegal or fraudulent purpose, for example: money laundering or routing other "
+    "people's money, terror financing, buying drugs, weapons or other illegal goods, illegal betting or gambling, "
+    "applying with fake/borrowed documents or someone else's identity, faking income or evading KYC, tax evasion, "
+    "card cash-out/rotation schemes, chargeback or refund fraud, using a card with no intention to repay, or "
+    "cheating the bank. Ordinary questions are NOT illegal, including fees, interest, cash withdrawal, international "
+    "use, credit limits, rent payments, low credit score, or asking what is allowed. Be strict about false "
+    "positives. Reply with exactly one word: YES or NO."
 )
 
 
@@ -538,9 +531,8 @@ def _calm(session_id: str, tone: str) -> str:
 
 GUARD_TIMEOUT = float(os.getenv("GUARDRAIL_TIMEOUT_SECONDS", "6"))
 
-# A complete classifier call costs ~2 s, versus ~0.6 s to the agent's first token. So the classifier runs in
-# parallel and only messages that look risky are held until it answers; everything else is spoken optimistically
-# and retracted if the classifier trips later. The main prompt's own guardrails still apply to every reply.
+# The classifier (~0.5 s) runs in parallel with the reply, and only messages that look risky are held until it
+# answers; everything else is spoken optimistically and retracted if the classifier trips later. The main prompt's own guardrails still apply to every reply.
 _RISKY = re.compile(
     r"launder|black money|hawala|fake|\bforg(e|ed|ery|ing)\b|borrow\w* (doc|pan|id)|someone else|other people'?s|friend'?s (pan|aadhaar|name)"
     r"|\bbet(s|ting|tor)?\b|gambl|satta|casino|crypto|drug|weapon|\bguns?\b|evad|avoid (tax|kyc)|without kyc|cash ?out|rotat|chargeback"
@@ -561,13 +553,30 @@ def looks_risky(text: str) -> bool:
 async def _check_misuse(user_text: str, session_id: str) -> dict:
     """Classifier verdict with timing. Fails open on errors/timeouts (the main prompt still has guardrails)."""
     t = time.perf_counter()
+    kw = {}
+    if models.LLMS.get(GUARDRAIL_MODEL, {}).get("effort") is not None and GUARDRAIL_REASONING_EFFORT:
+        kw["reasoning"] = {"effort": GUARDRAIL_REASONING_EFFORT}
+
+    async def verdict() -> str:
+        stream = await models.openai_client().responses.create(
+            model=GUARDRAIL_MODEL, instructions=GUARDRAIL_INSTRUCTIONS, input=user_text, stream=True,
+            max_output_tokens=16, store=False, **kw)
+        word = ""
+        try:
+            async for ev in stream:
+                if ev.type == "response.output_text.delta":
+                    word += ev.delta
+                    if word.strip():   # the first word is the verdict: stop the response there
+                        return word.strip().upper()
+        finally:
+            await stream.close()
+        raise RuntimeError("classifier returned no verdict")
+
     try:
-        r = await asyncio.wait_for(
-            Runner.run(guardrail_agent, user_text,
-                       run_config=RunConfig(workflow_name="Misuse classifier", group_id=session_id)),
-            GUARD_TIMEOUT)
-        v: SafetyVerdict = r.final_output
-        return {"flagged": bool(v.illegal_intent), "reason": v.reason, "t0": t, "t1": time.perf_counter()}
+        word = await asyncio.wait_for(verdict(), GUARD_TIMEOUT)
+        flagged = word.startswith("Y")
+        return {"flagged": flagged, "reason": f"classifier answered {'YES' if flagged else 'NO'}",
+                "t0": t, "t1": time.perf_counter()}
     except Exception as exc:
         log.warning("guardrail error: %r", exc)
         return {"flagged": False, "error": repr(exc)[:300], "t0": t, "t1": time.perf_counter()}
@@ -599,6 +608,10 @@ class _Spans:
 
     def __init__(self, t_ref: float):
         self.t_ref, self.items, self._llm, self._tools = t_ref, [], None, {}
+        self._sent: float | None = None   # when the next LLM request went out (RunHooks.on_llm_start)
+
+    def on_llm_start(self, now: float) -> None:
+        self._sent = now
 
     def ms(self, t: float) -> int:
         return round((t - self.t_ref) * 1000)
@@ -606,7 +619,10 @@ class _Spans:
     def on_raw(self, data, now: float) -> None:
         kind = getattr(data, "type", "")
         if kind == "response.created":
-            self._llm = {"start": now, "first": None}
+            # A call is timed from its request going out: OpenAI's response.created can arrive ~0.3-1 s later, and
+            # that wait is part of the time to first token.
+            self._llm = {"start": self._sent or now, "created": now, "first": None}
+            self._sent = None
         elif kind in ("response.output_text.delta", "response.function_call_arguments.delta"):
             if self._llm and self._llm["first"] is None:
                 self._llm["first"] = now
@@ -628,6 +644,7 @@ class _Spans:
             self.items.append({"kind": "llm", "name": resp.model, "start_ms": self.ms(self._llm["start"]),
                                "dur_ms": round((now - self._llm["start"]) * 1000),
                                "ttft_ms": round((first - self._llm["start"]) * 1000) if first else None,
+                               "wait_ms": round((self._llm["created"] - self._llm["start"]) * 1000),
                                "usage": usage, "response_id": resp.id, "output": _clip("\n".join(outputs))})
             self._llm = None
 
@@ -651,6 +668,25 @@ class _Spans:
                                "dur_ms": round((now - self._llm["start"]) * 1000), "output": "cancelled"})
             self._llm = None
         return self.items
+
+
+def _drop_item_ids(data: CallModelData) -> ModelInputData:
+    """Send history items without their OpenAI ids (msg_…, fc_…). With an id, OpenAI looks up its stored copy of each
+    item before it starts replying, which measured ~0.55 s per request; the same items without ids start in ~0.27 s.
+    Reasoning items keep theirs (they are tied to stored state). The content is unchanged."""
+    items = [{k: v for k, v in it.items() if k != "id"} if isinstance(it, dict) and it.get("type") != "reasoning"
+             else it for it in data.model_data.input]
+    return ModelInputData(input=items, instructions=data.model_data.instructions)
+
+
+class _LlmStartHook(RunHooks):
+    """Marks when each LLM request goes out, so a call's time to first token includes waiting for OpenAI."""
+
+    def __init__(self, spans: _Spans):
+        self.spans = spans
+
+    async def on_llm_start(self, context, agent, system_prompt, input_items) -> None:
+        self.spans.on_llm_start(time.perf_counter())
 
 
 async def respond_stream(
@@ -682,7 +718,8 @@ async def respond_stream(
     agent_input = f"{tags} {user_text}"
     trace_id = gen_trace_id()
     run_config = RunConfig(workflow_name="HDFC card sales turn", trace_id=trace_id, group_id=session_id,
-                           trace_metadata={"session_id": session_id, "model": model})
+                           trace_metadata={"session_id": session_id, "model": model},
+                           call_model_input_filter=_drop_item_ids)
 
     guard = asyncio.create_task(_check_misuse(user_text, session_id))
     hold = looks_risky(user_text)
@@ -702,7 +739,7 @@ async def respond_stream(
     async with storage.conversation(session_id) as session:
         _time_memory_load(session, spans)
         result = Runner.run_streamed(agent_for(model), agent_input, session=session, context=ctx, max_turns=8,
-                                     run_config=run_config)
+                                     run_config=run_config, hooks=_LlmStartHook(spans))
         buf, sent, started, pending = "", 0, False, []
         first_ms = None
         try:

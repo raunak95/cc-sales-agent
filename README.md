@@ -46,7 +46,7 @@ The detailed flow:
                                                               ├─► turn detector (multilingual model, local):
                                                               │     reply after 0.5 s if the words sound finished,
                                                               │     up to 3 s if they trail off ("and…", "मतलब…")
-                                                              ├─► SalesAgent.llm_node ─► agent.respond_stream ─────►  OpenAI gpt-5.6-luna
+                                                              ├─► SalesAgent.llm_node ─► agent.respond_stream ─────►  OpenAI gpt-6-luna
                                                               │     misuse classifier in parallel                   (Agents SDK, tools,
                                                               │     tools: card details, FAQ (BM25),                 memory in Redis/SQLite)
                                                               │            start_application, schedule_callback
@@ -70,10 +70,10 @@ still show on `/observe` under the "HTTP (older calls)" filter.
 | Job | Model (default) | Alternatives (Settings → Models) | Why this one |
 |---|---|---|---|
 | Speech-to-text | Sarvam `saaras:v4` | OpenAI `gpt-transcribe`, `gpt-4o-transcribe`, `gpt-4o-mini-transcribe`, `whisper-1` | Built for Indian languages and accents, auto-detects the language, and is the fastest measured (0.25–0.5 s) |
-| Sales agent (conversation, tool calls, structured reply) | OpenAI `gpt-5.6-luna`, reasoning `none` | `gpt-5.6-terra` / `sol`, `gpt-5.5`, `gpt-5.4-mini` / `nano`, `gpt-5-mini`, `gpt-4.1`, `gpt-4.1-mini` | Fast first token (~0.3–0.5 s) with reliable tool calls and structured output |
-| Safety classifier (illegal-use check, runs in parallel) | OpenAI `gpt-5.6-luna` (`OPENAI_GUARDRAIL_MODEL`) | any OpenAI model | Runs alongside the reply, so its ~2 s doesn't delay the caller |
+| Sales agent (conversation, tool calls, structured reply) | OpenAI `gpt-6-luna`, reasoning `none` | `gpt-5.6-luna` / `terra` / `sol`, `gpt-5.5`, `gpt-5.4-mini` / `nano`, `gpt-5-mini`, `gpt-4.1`, `gpt-4.1-mini` | Fast first token (~0.3–0.5 s) with reliable tool calls and structured output |
+| Safety classifier (illegal-use check, runs in parallel) | OpenAI `gpt-6-luna` (`OPENAI_GUARDRAIL_MODEL`) | any OpenAI model | One streamed YES/NO word (~0.5 s), run alongside the reply |
 | Text-to-speech | Sarvam `bulbul:v4-flash` (personas), `bulbul:v3` for other languages | Sarvam `bulbul:v3`; OpenAI `gpt-4o-mini-tts`, `tts-1` | Natural Indian voices in 11 languages, with tone personas; ~0.3 s for a short clause |
-| Call evaluation (after the call) | OpenAI `gpt-5.6-luna` at reasoning `medium` (`OPENAI_EVAL_MODEL`) | any OpenAI model, picked per evaluation on `/observe` | Thorough grading; it never runs during a call |
+| Call evaluation (after the call) | OpenAI `gpt-6-luna` at reasoning `medium` (`OPENAI_EVAL_MODEL`) | any OpenAI model, picked per evaluation on `/observe` | Thorough grading; it never runs during a call |
 | Fallback if Sarvam fails (out of credits, outage) | OpenAI `gpt-transcribe` and `gpt-4o-mini-tts` | `FALLBACK_STT` / `FALLBACK_TTS` | Keeps calls working; Sarvam is retried after 5 minutes |
 
 Conversation memory is server-side (Redis, or SQLite locally), keyed by the session id, which is also the LiveKit
@@ -109,9 +109,9 @@ https://docs.sarvam.ai/api/api-guides-tutorials/text-to-speech/voices) and a `v3
 
 | Capability | Used via | Model | Where in code | Notes |
 |---|---|---|---|---|
-| Agent loop: tool calling, multi-turn memory, structured output, streaming | OpenAI Agents SDK (`openai-agents` 0.26) on the Responses API | `OPENAI_MODEL`, default `gpt-5.6-luna`, reasoning effort `none`, verbosity `low` | `app/agent.py: respond_stream` | `output_type=AgentReply` forces `{tone, language, text}` in that order, so tone and language are known before the text streams. The text is decoded from the partial JSON as it arrives. `max_turns=8` bounds tool loops. The long static prompt (rules + catalog) comes first and per-call details (name, time) last, so OpenAI prompt caching applies. |
+| Agent loop: tool calling, multi-turn memory, structured output, streaming | OpenAI Agents SDK (`openai-agents` 0.26) on the Responses API | `OPENAI_MODEL`, default `gpt-6-luna`, reasoning effort `none`, verbosity `low` | `app/agent.py: respond_stream` | `output_type=AgentReply` forces `{tone, language, text}` in that order, so tone and language are known before the text streams. The text is decoded from the partial JSON as it arrives. `max_turns=8` bounds tool loops. The long static prompt (rules + catalog) comes first and per-call details (name, time) last, so OpenAI prompt caching applies. |
 | Session memory | `SQLiteSession` | | `data/sessions.db` | One history per call. Swap for Redis/Postgres-backed sessions when running more than one instance. |
-| Safety guardrail | Classifier agent run in parallel with the streamed reply | `OPENAI_GUARDRAIL_MODEL` (defaults to `OPENAI_MODEL`), reasoning effort `none`, 6 s timeout | `app/agent.py: _check_misuse, looks_risky` | A full classifier call costs ~2 s against ~0.6 s to the agent's first token, so it doesn't block every reply. Messages matching a risky-words pattern (betting, laundering, fake documents… in English and Hindi) are held until it answers. Others are spoken right away and, if it trips later, the server sends `retract`: the browser stops the audio and the fixed refusal replaces the reply. The system prompt adds a second layer on every reply. |
+| Safety guardrail | One-word YES/NO classifier, streamed, run in parallel with the reply | `OPENAI_GUARDRAIL_MODEL` (defaults to `OPENAI_MODEL`), reasoning effort `none`, 6 s timeout | `app/agent.py: _check_misuse, looks_risky` | It answers in ~0.5 s (it stops at its one-word verdict), but still doesn't block every reply. Messages matching a risky-words pattern (betting, laundering, fake documents… in English and Hindi) are held until it answers. Others are spoken right away and, if it trips later, the server sends `retract`: the browser stops the audio and the fixed refusal replaces the reply. The system prompt adds a second layer on every reply. |
 | Call evaluation | Separate grader agent with a structured `Evaluation` output, run after the call | `OPENAI_EVAL_MODEL` (defaults to `OPENAI_MODEL`), reasoning effort `medium` | `app/evaluator.py` | Never runs during a turn. See §6. |
 | Speech (optional) | `audio.transcriptions` / `audio.speech` | STT: `gpt-transcribe`, `gpt-4o-transcribe`, `gpt-4o-mini-transcribe`, `whisper-1`. TTS: `gpt-4o-mini-tts` (tone via `instructions`), `tts-1` | `app/models.py` | Selectable per turn in the UI. STT gets a vocabulary prompt (card names, rupees) and the call's language as a hint. Each persona maps to an OpenAI voice (Simran → marin, Ishita → coral, Shubh → cedar; nova/shimmer/onyx on `tts-1`). |
 | Tracing | Agents SDK built-in tracing | | OpenAI dashboard → Traces (linked from each turn on `/observe`) | **On by default; traces include prompts and transcripts.** Set `OPENAI_AGENTS_DISABLE_TRACING=1` or `OPENAI_AGENTS_TRACE_INCLUDE_SENSITIVE_DATA=false` for customers with data-handling constraints. |
@@ -135,7 +135,7 @@ turn, so models can be compared within one call; each turn's trace records the m
 | Call | Options | Default | Measured (this machine, per call) |
 |---|---|---|---|
 | Speech-to-text | Sarvam `saaras:v4`; OpenAI `gpt-transcribe`, `gpt-4o-transcribe`, `gpt-4o-mini-transcribe`, `whisper-1` | `saaras:v4` | Sarvam 0.3–0.7 s; `gpt-transcribe` ~0.8 s (English) to 1.6 s (Hindi). `gpt-4o-mini-transcribe` and `whisper-1` wrote "$30,000" for "thirty thousand" |
-| LLM | `gpt-5.6-luna`, `gpt-5.6-terra`, `gpt-5.6-sol`, `gpt-5.5`, `gpt-5.4-mini`, `gpt-5.4-nano` (reasoning `none`), `gpt-5-mini` (`minimal`), `gpt-4.1`, `gpt-4.1-mini` (no reasoning) | `OPENAI_MODEL` | First token 0.6–1.4 s for all; the evaluator scored `gpt-4.1-mini` noticeably lower on accuracy |
+| LLM | `gpt-6-luna`, `gpt-5.6-luna`, `gpt-5.6-terra`, `gpt-5.6-sol`, `gpt-5.5`, `gpt-5.4-mini`, `gpt-5.4-nano` (reasoning `none`), `gpt-5-mini` (`minimal`), `gpt-4.1`, `gpt-4.1-mini` (no reasoning) | `OPENAI_MODEL` | First token 0.6–1.4 s for all; the evaluator scored `gpt-4.1-mini` noticeably lower on accuracy |
 | Text-to-speech | Sarvam `bulbul:v4-flash`, `bulbul:v3`; OpenAI `gpt-4o-mini-tts`, `tts-1` | `bulbul:v4-flash` | Sarvam 0.3–0.8 s per sentence; OpenAI 1–2 s per sentence (so first audio is ~1 s later) |
 
 Each model runs at the lowest reasoning effort it accepts, because voice needs a fast first word. To add a model,
@@ -313,7 +313,7 @@ The overall score (0–100) is weighted to conversion, and compliance problems c
 |---|---|---|
 | `OPENAI_API_KEY` | — | Required |
 | `SARVAM_API_KEY` | — | Required |
-| `OPENAI_MODEL` | `gpt-5.6-luna` | Default sales agent model (the UI can pick another) |
+| `OPENAI_MODEL` | `gpt-6-luna` | Default sales agent model (the UI can pick another) |
 | `DEFAULT_STT` / `DEFAULT_TTS` | `sarvam/saaras:v4` / `sarvam/bulbul:v4-flash` | Default speech models, as ids from `GET /api/models` (e.g. `openai/gpt-transcribe`) |
 | `OPENAI_EVAL_MODEL` | = `OPENAI_MODEL` | Call evaluator model |
 | `OPENAI_EVAL_REASONING_EFFORT` | `medium` | Evaluator reasoning effort |

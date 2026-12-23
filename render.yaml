@@ -12,7 +12,7 @@ services:
       - key: SARVAM_API_KEY
         sync: false
       - key: OPENAI_MODEL
-        value: gpt-5.6-luna
+        value: gpt-6-luna
       - key: SALES_TEAM_EMAIL
         value: raunak95@gmail.com
       - key: SMTP_HOST
@@ -46,7 +46,7 @@ services:
       - key: SARVAM_API_KEY
         sync: false
       - key: OPENAI_MODEL
-        value: gpt-5.6-luna
+        value: gpt-6-luna
       - key: SALES_TEAM_EMAIL
         value: raunak95@gmail.com
       - key: SMTP_HOST

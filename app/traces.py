@@ -17,7 +17,7 @@ import sqlite3
 import threading
 import time
 
-from . import storage
+from . import models, storage
 
 log = logging.getLogger("app.traces")
 TTL = int(os.getenv("TRACE_TTL_SECONDS", str(30 * 24 * 3600)))
@@ -183,7 +183,27 @@ def latency(turn: dict) -> dict | None:
         "whole_reply": tm.get("total_ms"),
     }
     return {"transport": transport, "input": "voice" if voice else "typed", "lookup": bool(tools),
-            "steps": steps, "total": sum(steps.values()), "stats": stats}
+            "steps": steps, "total": sum(steps.values()), "stats": stats,
+            # Newer turns time the first token from the request going out; older ones from OpenAI's first event.
+            "ttft_from_request": bool(llm and llm[0].get("wait_ms") is not None),
+            **usage(turn)}
+
+
+def usage(turn: dict) -> dict:
+    """Token totals and cost of a turn's sales-agent LLM calls. cost_usd is None if any call's model is unpriced.
+    The safety check isn't counted: it stops at its one-word verdict, so OpenAI reports no usage for it
+    (~250 input tokens a turn, a fraction of a cent per thousand turns)."""
+    tok = {"input": 0, "cached": 0, "output": 0}
+    cost: float | None = 0.0
+    for sp in turn.get("spans") or []:
+        if sp.get("kind") != "llm" or not sp.get("usage"):
+            continue
+        u = sp["usage"]
+        for k in tok:
+            tok[k] += u.get(k) or 0
+        c = models.llm_cost(sp.get("name"), u.get("input") or 0, u.get("cached") or 0, u.get("output") or 0)
+        cost = None if c is None or cost is None else cost + c
+    return {"tokens": tok, "cost_usd": cost}
 
 
 async def latency_rows(limit: int = 200) -> list[dict]:

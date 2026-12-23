@@ -15,12 +15,13 @@ from openai.types.shared import Reasoning
 from . import sarvam, speech_text
 
 # ----------------------------------------------------------------------------- LLM (sales agent)
-DEFAULT_LLM = os.getenv("OPENAI_MODEL", "gpt-5.6-luna")
+DEFAULT_LLM = os.getenv("OPENAI_MODEL", "gpt-6-luna")
 _DEFAULT_EFFORT = os.getenv("OPENAI_REASONING_EFFORT", "none")
 
 # effort: the lowest reasoning effort the model accepts (fastest first word); None = not a reasoning model.
 # verbosity: GPT-5 family only.
 LLMS: dict[str, dict] = {
+    "gpt-6-luna":    {"label": "GPT-6 Luna", "effort": "none", "verbosity": True},
     "gpt-5.6-luna":  {"label": "GPT-5.6 Luna", "effort": "none", "verbosity": True},
     "gpt-5.6-terra": {"label": "GPT-5.6 Terra", "effort": "none", "verbosity": True},
     "gpt-5.6-sol":   {"label": "GPT-5.6 Sol", "effort": "none", "verbosity": True},
@@ -36,6 +37,24 @@ if DEFAULT_LLM not in LLMS:
             **LLMS}
 elif DEFAULT_LLM in LLMS and os.getenv("OPENAI_REASONING_EFFORT"):
     LLMS[DEFAULT_LLM] = {**LLMS[DEFAULT_LLM], "effort": _DEFAULT_EFFORT}
+
+
+# USD per 1M tokens: (input, cached input, output). OpenAI's list prices, checked Dec 2026 on each model's page at
+# developers.openai.com/docs/models (short-context rates). A model missing here has no cost shown; add it to price it.
+PRICES: dict[str, tuple[float, float, float]] = {
+    "gpt-6-luna": (0.10, 0.01, 0.50),
+    "gpt-5.6-luna": (0.20, 0.02, 1.20),
+}
+
+
+def llm_cost(model: str | None, input_tokens: int, cached_tokens: int, output_tokens: int) -> float | None:
+    """USD for one LLM call, or None if the model isn't priced. Cached tokens are part of input_tokens. `model` may
+    carry a dated suffix (gpt-6-luna-2026-…), so the longest matching price key wins."""
+    key = max((k for k in PRICES if (model or "").startswith(k)), key=len, default=None)
+    if key is None:
+        return None
+    inp, cached, out = PRICES[key]
+    return ((input_tokens - cached_tokens) * inp + cached_tokens * cached + output_tokens * out) / 1_000_000
 
 
 def resolve_llm(model: str | None) -> str:
