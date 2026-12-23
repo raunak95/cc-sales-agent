@@ -10,6 +10,7 @@
     llm: { label: "LLM call", short: "LLM", color: "var(--s-llm)" },
     tool: { label: "Tool call", short: "Tool", color: "var(--s-tool)" },
     tts: { label: "Text-to-speech", short: "TTS", color: "var(--s-tts)" },
+    memory: { label: "Memory load", short: "Memory", color: "var(--s-memory)" },
     wait: { label: "End-of-turn wait", short: "Turn end", color: "var(--l-wait)" },
   };
   const OUTCOME_LABEL = {
@@ -577,7 +578,7 @@
     const rows = [];
     spans.forEach((s) => {
       const k = KIND[s.kind] || { label: s.kind, short: s.kind, color: "#999" };
-      const name = s.kind === "wait" ? k.short : s.kind === "tool" ? s.name : s.kind === "llm" ? `${k.short} ${s.name.replace(/-\d{4}-\d{2}-\d{2}$/, "")}` : s.kind === "tts" ? `${k.short} #${++ttsN.n}${/filler/.test(s.name) ? " filler" : ""}` : k.short;
+      const name = s.kind === "wait" || s.kind === "memory" ? k.short : s.kind === "tool" ? s.name : s.kind === "llm" ? `${k.short} ${s.name.replace(/-\d{4}-\d{2}-\d{2}$/, "")}` : s.kind === "tts" ? `${k.short} #${++ttsN.n}${/filler/.test(s.name) ? " filler" : ""}` : k.short;
       const endMs = (s.start_ms || 0) + (s.dur_ms || 0);
       const durRight = endMs / max < 0.8;
       const detail = h("div", { class: "span-detail", hidden: true }, spanDetail(s));

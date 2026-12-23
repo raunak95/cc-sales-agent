@@ -3,7 +3,8 @@
   /* chart roles: categorical slots 1-5 of the validated reference palette (span kinds), one hue for magnitude */
   --s-stt: #257de0; --s-guardrail: #f47230; --s-llm: #00b894; --s-tool: #f2a600; --s-tts: #ee7fac;
   --bar: #257de0; --track: #eef2f8;
-  --l-wait: #7d8ba3; --l-handoff: #c3ccd9;   /* latency steps that are waiting, not a model's work */
+  --l-wait: #7d8ba3; --l-handoff: #c3ccd9;
+  --s-memory: #4b5b78;   /* latency steps that are waiting, not a model's work */
   --good: #0aac23; --good-ink: #006c10; --warning: #fbb315; --critical: #dc3c3d;
 }
 .obs a.btn { text-decoration: none; }

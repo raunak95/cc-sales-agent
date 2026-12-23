@@ -578,6 +578,22 @@ def _clip(v, n: int = 4000) -> str:
     return s if len(s) <= n else s[:n] + f"... [{len(s) - n} more chars]"
 
 
+def _time_memory_load(session, spans: "_Spans") -> None:
+    """Record how long the Runner takes to read the call's memory (Redis or SQLite) as a "memory" span."""
+    original = session.get_items
+
+    async def timed(*args, **kwargs):
+        t = time.perf_counter()
+        items = await original(*args, **kwargs)
+        if not any(sp["kind"] == "memory" for sp in spans.items):
+            spans.items.append({"kind": "memory", "name": f"load conversation ({storage.backend()})",
+                                "start_ms": spans.ms(t), "dur_ms": round((time.perf_counter() - t) * 1000),
+                                "output": f"{len(items)} items"})
+        return items
+
+    session.get_items = timed
+
+
 class _Spans:
     """Collects the agent-side spans of a turn (LLM calls, tool calls) from the SDK's stream events."""
 
@@ -684,6 +700,7 @@ async def respond_stream(
                 "retracted": retracted, "spans": items}
 
     async with storage.conversation(session_id) as session:
+        _time_memory_load(session, spans)
         result = Runner.run_streamed(agent_for(model), agent_input, session=session, context=ctx, max_turns=8,
                                      run_config=run_config)
         buf, sent, started, pending = "", 0, False, []

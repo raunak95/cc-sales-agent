@@ -14,6 +14,8 @@
     document.getElementById("hint").textContent = why;
     for (const id of ["mic", "textInput"]) { const el = document.getElementById(id); if (el) el.disabled = true; }
     const send = document.querySelector("#textForm button"); if (send) send.disabled = true;
+    document.querySelectorAll(".suggest .pill").forEach((b) => { b.disabled = true; });
+    const sug = document.querySelector(".suggest"); if (sug) sug.hidden = true;
     return;
   }
 

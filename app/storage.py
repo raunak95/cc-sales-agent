@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import os
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -32,16 +33,32 @@ def backend() -> str:
     return "redis" if REDIS_URL else ("sqlite:/tmp (ephemeral)" if ON_VERCEL and not os.getenv("DATA_DIR") else "sqlite")
 
 
+# One pooled Redis client per event loop, shared by every turn. A new connection per turn cost a TCP + TLS handshake
+# and AUTH (several round trips, ~1 s when Redis is on another continent) before the agent could read its memory.
+_redis_clients: dict[int, object] = {}
+
+
+def redis_client():
+    """The shared async Redis client for the running event loop (redis clients can't cross loops)."""
+    import redis.asyncio as aioredis
+
+    loop = asyncio.get_running_loop()
+    client = _redis_clients.get(id(loop))
+    if client is None:
+        for key in [k for k in _redis_clients if k != id(loop)]:
+            _redis_clients.pop(key, None)            # a finished loop (e.g. a test run); its sockets died with it
+        client = _redis_clients[id(loop)] = aioredis.from_url(
+            REDIS_URL, socket_keepalive=True, health_check_interval=30, retry_on_timeout=True)
+    return client
+
+
 @asynccontextmanager
 async def conversation(session_id: str) -> AsyncIterator[Session]:
-    """Open the memory for one call. A fresh connection per request keeps it safe on serverless runtimes."""
+    """Open the memory for one call, on the shared Redis connection pool (or the SQLite file)."""
     if REDIS_URL:
         from agents.extensions.memory import RedisSession
 
-        session = RedisSession.from_url(session_id, url=REDIS_URL, key_prefix="cardagent:session", ttl=SESSION_TTL)
-        try:
-            yield session
-        finally:
-            await session.close()
+        # The client is injected, so session.close() would leave it open anyway: the pool outlives the turn.
+        yield RedisSession(session_id, redis_client=redis_client(), key_prefix="cardagent:session", ttl=SESSION_TTL)
     else:
         yield SQLiteSession(session_id, str(data_dir() / "sessions.db"))

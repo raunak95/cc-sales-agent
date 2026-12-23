@@ -118,6 +118,7 @@ a.btn { text-decoration: none; }
 }
 .mic:hover { box-shadow: 0 22px 48px rgba(0, 76, 143, .42), inset 0 -6px 18px rgba(0, 0, 0, .18); }
 .mic:focus-visible { outline: 4px solid rgba(31, 111, 209, .45); outline-offset: 6px; }
+.mic:disabled { background: #9aa8bf; box-shadow: none; cursor: not-allowed; }
 .mic svg { width: 36%; height: 36%; fill: currentColor; grid-area: 1 / 1; }
 .icon-stop, .spinner { display: none; }
 .mic-wrap.listening .mic { background: radial-gradient(circle at 30% 25%, #ff5a5f, var(--red) 55%, #9e1015); box-shadow: 0 18px 44px rgba(226, 35, 42, .38); }
