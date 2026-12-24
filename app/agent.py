@@ -749,17 +749,21 @@ async def respond_stream(
                 if ev.type == "run_item_stream_event":
                     if ev.name == "tool_called":
                         spans.on_tool_called(ev.item.raw_item, now)
-                        if not started and not filler_sent and not hold:
-                            filler_sent = True     # a tool round trip adds seconds: let the caller say "one moment"
-                            yield {"type": "filler"}
-                            yielded = True
                     elif ev.name == "tool_output":
                         spans.on_tool_output(ev.item.raw_item, ev.item.output, now)
                     continue
                 if ev.type != "raw_response_event":
                     continue
                 spans.on_raw(ev.data, now)
-                if getattr(ev.data, "type", "") != "response.output_text.delta":
+                kind = getattr(ev.data, "type", "")
+                if (kind == "response.output_item.added" and getattr(ev.data.item, "type", "") == "function_call"
+                        and not started and not filler_sent and not hold):
+                    # A tool round trip adds seconds: say "one moment" as soon as the model picks a tool. The SDK's
+                    # tool_called event only comes once OpenAI closes the response, ~1 s later.
+                    filler_sent = True
+                    yield {"type": "filler"}
+                    yielded = True
+                if kind != "response.output_text.delta":
                     continue
                 buf += ev.data.delta
                 if not started:

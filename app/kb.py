@@ -92,6 +92,24 @@ def card_page_text(slug: str) -> tuple[str, str]:
         return (snap.read_text(encoding="utf-8") if snap.exists() else ""), "snapshot"
 
 
+_POINTS_TOPIC = re.compile(r"redeem|redemption|point|coin|cash ?back|worth|value|convert|conversion", re.I)
+_RATE_TABLE = re.compile(r"\bequivalent( to)?:?$", re.I)                       # "1 Reward Point Equivalent to"
+_RATE_LINE = re.compile(r"(\b1 [a-z ]*(point|rp|fp|xrp|neucoin)s?\b.*(=|equivalent)|=)\s*(up ?to\s*)?(to\s*)?"
+                        r"(₹|rs|re|inr)?[.\s]*₹?\s*\d", re.I)
+
+
+def _redemption_rates(lines: list[str]) -> list[int]:
+    """Line numbers of what a point is worth. A rate table is taken whole: its rows ("CashBack ... = ₹1") often don't
+    contain the words asked about, and a table with rows missing makes the wrong rate look right."""
+    keep: set[int] = set()
+    for i, ln in enumerate(lines):
+        if _RATE_TABLE.search(ln):
+            keep.update(range(max(0, i - 1), min(len(lines), i + 13)))
+        elif _RATE_LINE.search(ln):
+            keep.add(i)
+    return sorted(keep)
+
+
 def focus_text(text: str, topic: str | None, max_chars: int = 6000) -> str:
     """Return the parts of a card page most relevant to `topic` (or the start of the page)."""
     if not topic:
@@ -113,7 +131,12 @@ def focus_text(text: str, topic: str | None, max_chars: int = 6000) -> str:
         low = ln.lower()
         if any(k in low for k in keys):
             keep.update(range(max(0, i - 1), min(len(lines), i + 3)))
-    picked = "\n".join(lines[i] for i in sorted(keep)) or text
+    rates = _redemption_rates(lines) if _POINTS_TOPIC.search(topic) else []
+    picked = "\n".join(lines[i] for i in sorted(keep - set(rates))) or ("" if rates else text)
+    if rates:   # first, so the length limit never cuts them
+        picked = ("Redemption rates (the rate depends on how points are redeemed; if an option has no rate here, say "
+                  "you'll confirm it, don't guess):\n" + "\n".join(lines[i] for i in rates)
+                  + "\n\nOther details:\n" + picked)
     return picked[:max_chars]
 
 
