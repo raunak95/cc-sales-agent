@@ -12,7 +12,11 @@ ends, graded by a separate evaluator LLM on sales effectiveness. Both are on the
 speech, any of several OpenAI models for the agent), per call.
 
 This README is written for forward-deployed engineers and deployment strategists: what runs where, which vendor
-service does what, what it costs in latency, and what to change for a customer deployment.
+service does what, what it costs in latency, and what to change for a customer deployment. How it got here, with dates
+and measured results, is in the [change history](#13-change-history-and-results).
+
+**Result so far:** the typical (median) live reply went from **6.5 s to 1.9 s**, measured from the moment the caller
+stops talking to the first audio of the reply. The latest figure comes from one 11-turn call.
 
 ---
 
@@ -120,7 +124,7 @@ https://docs.sarvam.ai/api/api-guides-tutorials/text-to-speech/voices) and a `v3
 
 | Component | Purpose |
 |---|---|
-| hdfc.bank.in (public pages) | Source of card facts. Fetched live by the `read_hdfc_card_details` tool (6 h in-memory cache), with snapshots in `data/cards/` as fallback. |
+| hdfc.bank.in (public pages) | Source of card facts. The `read_hdfc_card_details` tool reads saved snapshots in `data/cards/`; `KB_LIVE_FETCH=1` fetches the live pages instead (6 h in-memory cache). There is no web search. |
 | SMTP (e.g. Gmail + App Password) | Emails a 15-minute calendar invite for each booked callback to `SALES_TEAM_EMAIL`. Its title, location and description carry the caller's name and mobile number. Sent in the background so the call isn't held up, and the result is saved on the lead (`email_status`). |
 | LiveKit (server + Agents 1.9) | Real-time voice transport (WebRTC), voice-activity detection (Silero), end-of-turn detection (multilingual turn-detector model, runs locally in the worker), interruptions, transcript streaming. Local: `livekit-server --dev`; production: LiveKit Cloud or self-hosted. |
 | SQLite | Sessions and leads. |
@@ -207,18 +211,18 @@ local rules on automated sales calls before going live.
 
 ---
 
-## 5. Latency budget (measured locally over LiveKit, India → vendor APIs)
+## 5. Latency budget
 
-What the caller feels is the time from when they stop talking to the first audio of the reply. Measured with
-`scripts/livekit_call_test.py`, a scripted caller that joins the room and speaks, on Sarvam speech:
+What the caller feels is the time from when they stop talking to the first audio of the reply. Measured on a live call on
+24 December 2026 (11 spoken turns, worker on LiveKit Cloud in Mumbai, `gpt-6-luna`, Sarvam speech):
 
-| Stage | Typical | Notes |
+| Stage | Average | Notes |
 |---|---|---|
-| End of turn | 0.6–1.2 s | From the caller going quiet to the agent starting: streamed transcript, then the turn detector decides. Up to 3 s when the words trail off (often on Hindi) |
-| STT | ~0.5 s after they stop | Sarvam streaming; it runs inside the end-of-turn wait |
-| Agent to first words | 1.0–1.4 s | Streamed. A tool call adds ~1.5–2 s, covered by "One moment, let me check that." |
-| TTS, first clip | 0.3–0.6 s | The first clip is cut at the first comma |
-| **End of speech to first audio** | **~3–4 s; ~5 s with a lookup** | Measured at the test caller, including WebRTC transport |
+| End of turn | 0.75 s | From the caller going quiet to the agent starting: streamed transcript (~0.5 s), then the turn detector decides. Up to 3 s when the words trail off |
+| Agent to first words | 0.8 s | Streamed. 0.4–0.9 s without a lookup; 1.7–1.8 s with one, before the "one moment" fix below |
+| TTS, first clip | 0.4 s | The first clip is cut at the first comma |
+| **End of speech to first audio** | **2.0 s (median 1.9 s, slowest 3.0 s)** | The two slowest replies were the two that used a tool |
+| Safety check (in parallel) | 0.35 s | Runs alongside the reply, so it isn't part of the total |
 
 **What was done for latency, and why:**
 - **Turn detection by model, not just silence:** replies come sooner when the words sound finished, and wait
@@ -232,7 +236,14 @@ What the caller feels is the time from when they stop talking to the first audio
   first sentence, and later sentences are voiced in parallel while it plays.
 - **No needless lookups:** the agent answers pitches, fees, waivers and eligibility from the catalog in its prompt.
   A lookup tool call costs ~2.5 s.
-- **Classifier in parallel:** it used to gate every reply, at 2–4.6 s. Now it runs alongside (§2).
+- **Classifier in parallel:** it used to gate every reply, at 2–4.6 s. Now it runs alongside (§2), and answers in one
+  streamed word (~0.35 s, was ~2.4 s).
+- **No message IDs in the history:** with them, OpenAI looked up its stored copy of every earlier message before it
+  started (~0.8 s to start responding, against ~0.3 s without).
+- **Last piece voiced at once:** OpenAI closes a response ~1.1 s after its last word. The last piece of a reply, and the
+  "one moment" line before a lookup, no longer wait for that.
+- **Worker in Mumbai:** close to the callers and to Sarvam, and always running, so there are no cold starts mid-call.
+- **Reused Redis connections:** the app used to open a new one every turn.
 - **Reasoning effort `none`:** the default effort added 1–3 s per call.
 - **Streaming end to end:** audio in over WebRTC, streamed STT, streamed agent text, a TTS call per clause, and audio
   out over WebRTC as soon as the first clip is ready.
@@ -241,13 +252,12 @@ What the caller feels is the time from when they stop talking to the first audio
   rate, preprocessing) make no measurable difference.
 
 **Next levers:**
-1. Streaming STT (Sarvam's WebSocket API, as a streaming LiveKit STT) to transcribe while the caller is still
-   talking. The worker is long-running, so WebSockets are no longer a problem.
+1. End-of-turn wait (0.75 s), now about as long as the agent step. LiveKit preemptive generation would start the reply
+   before the turn is final. It is off because a speculative run would write to the agent's memory; it needs the
+   memory write moved to the end of the turn.
 2. Sarvam streaming TTS (first byte ~0.38 s against ~0.6–0.8 s for a whole clip). LiveKit plays PCM frames as they
-   arrive, so this no longer needs browser support.
-3. LiveKit preemptive generation (start the reply before the turn is final). It is off because a speculative run
-   would write to the agent's memory; it needs the memory write moved to the end of the turn.
-4. Host the worker near the APIs and the callers (Mumbai), and use LiveKit Cloud's nearest edge.
+   arrive, so this needs no browser support.
+3. The full answer after a lookup, which still takes two LLM calls.
 
 ---
 
@@ -461,7 +471,7 @@ docker run -p 8000:8000 --env-file .env card-agent` for the web app (it honours 
 - [ ] Persistent volume for `DATA_DIR`, or set `REDIS_URL` before scaling past one instance (mandatory on serverless)
 - [ ] Set a long random `ADMIN_TOKEN` (it guards `/observe`, which shows transcripts and customer details); put `/observe` and `/api/leads` behind SSO, or replace it with a CRM push (Salesforce/LeadSquared webhook in `leads.py`)
 - [ ] Rate limiting per IP/session (public page that spends API credits); consider CAPTCHA or OTP before long calls
-- [ ] Decide tracing and data-retention policy (OpenAI traces, SQLite transcripts); add a retention job
+- [ ] Decide tracing and data-retention policy (OpenAI traces; call traces kept 30 days and conversation memory 7 days in Redis; leads have no expiry)
 - [ ] Data-residency review: audio goes to Sarvam (India), text to OpenAI
 - [ ] Legal sign-off on the wording of the opening AI disclosure, on recording/consent language, and on the persona's sales tactics
   against the bank's mis-selling policies (RBI fair-practices code)
@@ -511,5 +521,58 @@ docker run -p 8000:8000 --env-file .env card-agent` for the web app (it honours 
   only share them when they run on the same machine. Set `REDIS_URL` for any real deployment.
 - v4-flash personas exist only for some languages. Tamil, Telugu, Bengali and others use `bulbul:v3` with the same
   speaker name and prosody-only tone.
+- HDFC's own Regalia Gold page gives two values for a point redeemed against the statement (up to ₹0.20 and up to
+  ₹0.15), so the agent may quote either. The saved INFINIA page has no rate for flights.
+- The call grader uses the same model as the agent by default, so it isn't an independent check.
 - Some generic FAQ figures (late-fee slabs, cash-withdrawal fee, point validity) are illustrative sample data.
 - Demo, not an official HDFC Bank service. Card data comes from public pages on hdfc.bank.in (scraped December 2026).
+
+---
+
+## 13. Change history and results
+
+All dates are 2026, India time. "Live" means measured on real calls to the deployed app; "test" means scripted or
+repeated runs from a laptop. Reply time runs from the caller going quiet to the first audio of the reply.
+
+### Reply time, version by version
+
+| When | Version | Reply time | How it was measured |
+|---|---|---|---|
+| 10 Dec, 01:24 | First pipeline: record, transcribe, answer, speak | ~5–9 s (8–12 s for the agent alone with a lookup) | Test |
+| 10 Dec, 12:22 | Streaming, safety check in parallel | ~2.5–3.5 s | Test |
+| 23 Dec | The same HTTP pipeline on Vercel | **6.5 s** median; one reply took 31 s | Live |
+| 24 Dec, 01:05 | LiveKit worker in Mumbai | **3.2 s** median, 3.4 s average, 6.3 s slowest | Live, 4 calls, 55 turns |
+| 24 Dec, 14:19 | Agent-step fixes and `gpt-6-luna` | **1.9 s** median, 2.0 s average, 3.0 s slowest | Live, 1 call, 11 turns |
+
+The last row is a single call, so treat it as an early result.
+
+### Iterations
+
+| Date | What changed | Why | Result |
+|---|---|---|---|
+| **10 Dec** (`d4e2961`, `20589ba`) | First voice agent: Sarvam speech, OpenAI agent with tools, sales persona, three voices, interruptions | Prove the sales conversation works in Indian languages | Working end to end |
+| **10 Dec** (`7a734e1`) | Memory and leads moved to Redis when deployed | Vercel's disk is temporary, so calls lost their history | Conversations survive between requests |
+| **10 Dec** (`806f68f`) | Noise-aware interruption detection, language lock, safe retries | Background noise cut the agent off | Steady noise is rejected; a retried turn never runs twice |
+| **10 Dec** (`659e9d1`) | Streamed replies, speech sentence by sentence, parallel safety check, saved card pages instead of live fetches | The safety check alone held up every reply by 2–4.6 s | 8–12 s → ~2.5–3.5 s (test) |
+| **10 Dec** (`b19faf9`) | `/observe`: traces, timings and token use for every step, plus an LLM grader for each call | Find problems from evidence | The later latency fixes came from these traces |
+| **10 Dec** (`eb9a164`, `2558b00`, `7bb376a`) | Shorter turns, spend question first, one card led by its key benefit, spoken numbers, voice test scripts | Early calls were too long and asked too much before pitching | Replies usually under 25 words |
+| **10 Dec** (`cae9183`) | Calendar invites for booked callbacks | Give the sales team something to act on | 15-minute invite with the caller's details (needs SMTP settings) |
+| **10 Dec** (`365fd7c`) | Voice moved to LiveKit (WebRTC) with Silero VAD and a turn-detector model | Browser-side silence detection was fragile | Natural interruptions; first turn ~7 s → ~3 s with warm-up (test) |
+| **23–24 Dec** (`caddaa6`, `d212bcb`, `dd15a29`) | Latency by step on `/observe`, streaming speech-to-text, old HTTP pipeline removed, Redis connections reused | A live reply took 31 s; 27 s of it was waiting on Vercel, most likely a cold start | One voice path, and reply time measured from when the caller stops talking |
+| **24 Dec** (`1a82913`, `1ee696f`) | Voice worker hosted on LiveKit Cloud in Mumbai | Vercel can't run a long-lived worker, and the app ran far from callers | 6.5 s → 3.1–3.2 s median (live) |
+| **24 Dec** (`44f6ef3`) | Message IDs removed from the history; one-word safety check; `gpt-6-luna`; tokens and cost per session on `/observe` | OpenAI was looking up every past message; the safety check waited for a written reason | OpenAI starts in ~0.3 s, was ~0.8 s (test); safety check 2.4 s → 0.35 s (live), 24 of 24 test messages still correct |
+| **24 Dec** (`9dcaa85`) | The last piece of each reply is voiced as soon as it is written | It waited ~1.1 s for OpenAI to close the response, which hit short replies hardest | Single-piece replies: 4.0 s median → 1.5–1.9 s (live, 9 and 3 replies) |
+| **24 Dec** (`9071a8e`) | The greeting says it is HDFC Bank's AI card specialist | RBI's AI guidance of 10 December 2026 (para 149) asks for customers to be told | Every call discloses AI in its first sentence |
+| **24 Dec** (tested, not yet live) | "One moment, let me check that" plays as soon as the agent picks a tool | It also waited for OpenAI to close the response | 1.6 s → 0.4 s to the line (test, 8 lookups each); the full answer still takes ~2.1 s |
+| **24 Dec** (tested, not yet live) | Card lookups always include the full table of what a point is worth | The lookup dropped HDFC's ₹1 line for Millennia, so the agent sometimes said 30 paise | 28 of 28 repeat answers correct, in English and Hindi (test) |
+
+### What we learned
+
+- **Measure before fixing.** The safety check looked like the bottleneck at 2.4 s, but it runs alongside the reply and
+  never delayed the start in 55 live turns. The real waits were hidden around the model call.
+- **Local numbers hide deployment problems.** The version that took ~2.5–3.5 s on a laptop took 6.5 s live.
+- **Wrong answers can come from the lookup, not the model.** The Millennia error was fixed by giving the agent the full
+  rate table, not by adding a prompt rule.
+- **Disclosure changed twice.** The first version opened by saying it was an AI. It was removed on 10 December for a
+  smoother opening and restored on 24 December after reading RBI's guidance. Its effect on conversion hasn't been
+  measured.
