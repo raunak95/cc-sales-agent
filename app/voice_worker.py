@@ -31,6 +31,7 @@ from livekit.agents import (  # noqa: E402
     AgentServer,
     AgentSession,
     APIConnectOptions,
+    FlushSentinel,
     JobContext,
     JobProcess,
     LanguageCode,
@@ -269,6 +270,9 @@ class SalesAgent(Agent):
                     final = ev
                 elif ev["type"] == "retract":
                     retracted = True   # the guardrail tripped after words were spoken: stop, then say the refusal
+                elif ev["type"] == "text_end":
+                    if not retracted:
+                        yield FlushSentinel()   # voice the last piece now instead of when the LLM stream closes
                 elif not retracted and (text := self._speak(ev)):
                     yield text
         except (asyncio.CancelledError, GeneratorExit):

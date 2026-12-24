@@ -703,9 +703,10 @@ async def respond_stream(
     """Stream one agent turn on the chosen LLM.
 
     Yields {"type": "start", "tone", "language"} once known, then {"type": "delta", "text"} pieces of the spoken
-    reply, then {"type": "final", "reply": AgentReply, "blocked": bool, "first_ms": ..., "trace": {...}}. The misuse
-    classifier runs in parallel: risky-looking messages are held until it clears them; for the rest, a late trip
-    yields {"type": "retract"} before the refusal. `trace` holds the turn's spans, timed from `t_ref`.
+    reply, {"type": "text_end"} as soon as the last word is in (OpenAI closes the response ~1 s later, so the voice
+    shouldn't wait for "final"), then {"type": "final", "reply": AgentReply, "blocked": bool, "first_ms": ...,
+    "trace": {...}}. The misuse classifier runs in parallel: risky-looking messages are held until it clears them; for
+    the rest, a late trip yields {"type": "retract"} before the refusal. `trace` holds the turn's spans, timed from `t_ref`.
     """
     t0 = time.perf_counter()
     spans = _Spans(t_ref or t0)
@@ -740,7 +741,7 @@ async def respond_stream(
         _time_memory_load(session, spans)
         result = Runner.run_streamed(agent_for(model), agent_input, session=session, context=ctx, max_turns=8,
                                      run_config=run_config, hooks=_LlmStartHook(spans))
-        buf, sent, started, pending = "", 0, False, []
+        buf, sent, started, pending, text_ended = "", 0, False, [], False
         first_ms = None
         try:
             filler_sent = False
@@ -769,10 +770,13 @@ async def respond_stream(
                         continue
                     started = True
                     pending.append({"type": "start", "tone": _calm(session_id, tone), "language": lang})
-                text, _ = _partial_string(buf[_TEXT_START.search(buf).end():])
+                text, closed = _partial_string(buf[_TEXT_START.search(buf).end():])
                 if len(text) > sent:
                     pending.append({"type": "delta", "text": text[sent:]})
                     sent = len(text)
+                if closed and not text_ended:
+                    text_ended = True
+                    pending.append({"type": "text_end"})
                 if guard.done() and guard.result()["flagged"]:
                     raise _Blocked
                 if guard.done() or not hold:
