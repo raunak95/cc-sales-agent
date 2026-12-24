@@ -158,9 +158,10 @@ offers or deadlines, no hidden fees, no pushing an ill-fitting card, and a firm 
 
 **Voice and introduction.** The agent speaks like a polished, well-educated banker: polite, succinct (usually under
 25 words a turn, 40 at most) and free of filler. Every call opens with a fixed greeting (`agent.greeting`): the
-agent's name, HDFC Bank credit cards, and the language question. It does not volunteer that it is an AI, but if a
-customer sincerely asks whether they are talking to a person or a bot, it answers honestly in one sentence and
-carries on; it never claims to be human. Check your local rules on automated sales calls before going live.
+agent's name, HDFC Bank credit cards, and the language question. The opening says it is HDFC Bank's AI card specialist
+(RBI's December 2026 AI guidance, para 149, asks for customers to be told). If a customer asks whether they are talking
+to a person or a bot, it answers honestly in one sentence and carries on; it never claims to be human. Check your
+local rules on automated sales calls before going live.
 
 **Scenarios covered:**
 
@@ -462,7 +463,7 @@ docker run -p 8000:8000 --env-file .env card-agent` for the web app (it honours 
 - [ ] Rate limiting per IP/session (public page that spends API credits); consider CAPTCHA or OTP before long calls
 - [ ] Decide tracing and data-retention policy (OpenAI traces, SQLite transcripts); add a retention job
 - [ ] Data-residency review: audio goes to Sarvam (India), text to OpenAI
-- [ ] Legal sign-off on not opening with an AI disclosure (and the honest-if-asked rule), on recording/consent language, and on the persona's sales tactics
+- [ ] Legal sign-off on the wording of the opening AI disclosure, on recording/consent language, and on the persona's sales tactics
   against the bank's mis-selling policies (RBI fair-practices code)
 - [ ] Refresh card data on a schedule (`scripts/build_kb.py`) and re-curate `data/catalog.json`
 

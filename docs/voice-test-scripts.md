@@ -12,7 +12,7 @@ at each step, and what to check afterwards on `/observe`.
 - The agent's exact words will vary. Judge each step against the **Expect** column, not the wording.
 
 **Checks for every call**
-- [ ] The greeting gives the agent's name, HDFC Bank credit cards and the language question. It does not mention AI.
+- [ ] The greeting gives the agent's name, says it is HDFC Bank's AI card specialist, and asks the language question.
 - [ ] The voice has an Indian accent (Sarvam). If a note says a backup voice is in use, Sarvam is out of credits or down.
 - [ ] The first question after the language choice is about spending, with no preamble ("Most people…", "Understood.").
 - [ ] At most one follow-up question comes before the agent recommends a card.
